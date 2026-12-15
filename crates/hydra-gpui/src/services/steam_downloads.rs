@@ -604,8 +604,11 @@ pub fn install_choices(app_id: &str) -> Option<Vec<Library>> {
     (libraries.len() > 1).then_some(libraries)
 }
 
+/// The last answer: the app, when, and its choices.
+type CachedChoices = (String, Instant, Option<Vec<Library>>);
+
 thread_local! {
-    static CHOICES: std::cell::RefCell<Option<(String, Instant, Option<Vec<Library>>)>> =
+    static CHOICES: std::cell::RefCell<Option<CachedChoices>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -625,12 +628,6 @@ pub fn cached_install_choices(app_id: &str) -> Option<Vec<Library>> {
         *cache = Some((app_id.to_string(), Instant::now(), choices.clone()));
         choices
     })
-}
-
-/// UI thread: installs `app_id` through the queue. Err(code) when it can't
-/// (no Steam library); the caller falls back to `steam://install`.
-pub fn install_in_app(app_id: &str) -> Result<(), &'static str> {
-    queue(app_id, false, None)
 }
 
 /// Queues an install of `app_id`: into the library that already has it
