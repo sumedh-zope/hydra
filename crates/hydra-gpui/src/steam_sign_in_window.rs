@@ -162,11 +162,13 @@ pub fn open(cx: &mut App) {
     }
 }
 
-/// Close the window (deferred), stopping what waits on Steam.
+/// Close the window (deferred), stopping what waits on Steam. Safe to call
+/// from inside an update of the window itself (a finished sign-in does):
+/// the entity is only touched once that update has ended.
 pub fn close(cx: &mut App) {
     if let Some((window, entity)) = OPEN.with(|o| o.borrow_mut().take()) {
-        entity.update(cx, |w, _| w.stop_waiting());
         cx.defer(move |cx| {
+            entity.update(cx, |w, _| w.stop_waiting());
             let _ = window.update(cx, |_, window, _| window.remove_window());
             focus_main(cx);
         });
