@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 
 use crate::app_info::Os;
 
+/// The `StateFlags` bits Steam sets while it downloads, updates or
+/// validates an app.
+pub const STEAM_UPDATING: u32 = 256 | 512 | 1024;
+
 /// Steam's "fully installed" state.
 pub const STATE_FULLY_INSTALLED: u32 = 4;
 
@@ -171,6 +175,21 @@ impl AppManifest {
         std::fs::rename(&temporary, &target)?;
         Ok(target)
     }
+}
+
+/// A top-level field of an existing manifest (`installdir`, `buildid`, ...),
+/// case ignored.
+pub fn read_field(library: &Path, app_id: u32, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path(library, app_id)).ok()?;
+    let kv = steamroom::types::key_value::parse_text_kv(&text).ok()?;
+    let steamroom::types::key_value::KvValue::Children(children) = &kv.value else {
+        return None;
+    };
+    children
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .and_then(|(_, child)| child.as_str())
+        .map(str::to_string)
 }
 
 /// The `StateFlags` of an existing manifest, if there is one.

@@ -289,10 +289,6 @@ fn file_count(manifest: &DepotManifest) -> u64 {
         .count() as u64
 }
 
-/// Steam's appmanifest flags while the Steam client works on an app: update
-/// started (256), paused (512), running (1024).
-const STEAM_UPDATING: u32 = 256 | 512 | 1024;
-
 /// The install folder in the library.
 pub fn install_dir(library: &Path, details: &AppDetails) -> PathBuf {
     let folder = if details.install_dir.is_empty() {
@@ -311,7 +307,7 @@ pub fn install(request: &Request, progress: &Arc<Progress>, cancel: &Cancel) -> 
 async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
     let app = request.app_id;
     if appmanifest::read_state_flags(&request.library, app)
-        .is_some_and(|flags| flags & STEAM_UPDATING != 0)
+        .is_some_and(|flags| flags & appmanifest::STEAM_UPDATING != 0)
     {
         return Err(Error::SteamBusy { app });
     }

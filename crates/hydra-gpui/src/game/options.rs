@@ -1502,6 +1502,28 @@ impl GamePage {
                             |page: &mut GamePage, _, _, cx| page.open_reset_achievements(cx),
                         )),
                     ));
+                    // Update and repair, with Hydra's own Steam client
+                    let steam_app = if o.shop == "steam" && has_files {
+                        Some(o.object_id.clone())
+                    } else {
+                        super::option_actions::steam_target_app_id()
+                    };
+                    if let Some(app_id) = steam_app
+                        .filter(|_| crate::services::steam_downloads::available() && !downloading)
+                    {
+                        rows.push(danger_row(
+                            tr("settings.steam_room_verify_label"),
+                            tr("settings.steam_room_verify_description"),
+                            o.deleting,
+                            warning_button(
+                                "options-steam-verify",
+                                tr("settings.steam_room_verify"),
+                                move |_, _, cx| {
+                                    crate::services::steam_downloads::verify(&app_id, cx)
+                                },
+                            ),
+                        ));
+                    }
                     rows.push(danger_row(
                         tr("game_details.danger_files_label"),
                         files_description,

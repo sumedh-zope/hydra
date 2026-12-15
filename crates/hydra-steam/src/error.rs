@@ -32,6 +32,12 @@ pub enum Error {
     SteamBusy { app: u32 },
     #[error("cancelled")]
     Cancelled,
+    /// No appmanifest for the app in that library.
+    #[error("app {app} isn't installed there")]
+    NotInstalled { app: u32 },
+    /// The appmanifest's install folder isn't a plain folder name.
+    #[error("app {app}'s install folder isn't safe to remove")]
+    UnsafeInstallDir { app: u32 },
     /// Steam refused a call (access denied).
     #[error("Steam refused the request")]
     Denied,
@@ -63,6 +69,8 @@ impl Error {
             Error::NoCdnServers => "steam-no-cdn-servers",
             Error::SteamBusy { .. } => "steam-busy",
             Error::Cancelled => "cancelled",
+            Error::NotInstalled { .. } => "steam-not-installed",
+            Error::UnsafeInstallDir { .. } => "steam-unsafe-install-dir",
             Error::Denied => "steam-denied",
             Error::RateLimited => "steam-rate-limited",
             Error::QrExpired => "steam-qr-expired",

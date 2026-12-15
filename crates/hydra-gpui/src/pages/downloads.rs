@@ -2051,7 +2051,7 @@ fn show_row_menu(
         {
             items.push(Item::new("pause", tr("downloads.pause"), "columns"));
         }
-        if downloader == Some(Downloader::Epic) && status == "error" {
+        if matches!(downloader, Some(Downloader::Epic | Downloader::Steam)) && status == "error" {
             items.push(Item::new(
                 "integrations",
                 tr("settings.integrations"),

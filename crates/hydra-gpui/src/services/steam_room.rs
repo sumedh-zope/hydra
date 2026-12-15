@@ -146,6 +146,11 @@ pub fn error_key(code: &str) -> &'static str {
         "steam-qr-expired" => "steam_room_error_qr_expired",
         "steam-unsupported-confirmation" => "steam_room_error_unsupported",
         "steam-sign-in-expired" => "steam_room_error_expired",
+        "steam-not-installed" => "steam_room_error_not_installed",
+        "steam-busy" => "steam_room_error_busy",
+        "steam-unsafe-install-dir" => "steam_room_error_unsafe_folder",
+        "steam-disk-error" => "steam_room_error_disk",
+        "steam-sign-in-required" => "steam_room_error_sign_in_required",
         _ => "steam_room_error_unavailable",
     }
 }
@@ -178,6 +183,11 @@ mod tests {
             "steam-unsupported-confirmation",
             "steam-sign-in-expired",
             "steam-unavailable",
+            "steam-not-installed",
+            "steam-busy",
+            "steam-unsafe-install-dir",
+            "steam-disk-error",
+            "steam-sign-in-required",
             "something-new",
         ]
         .into_iter()
@@ -188,12 +198,13 @@ mod tests {
             include_str!("../steam_sign_in_window.rs"),
             include_str!("../pages/settings/integrations_steam_room.rs"),
             include_str!("steam_downloads.rs"),
+            include_str!("../game/option_actions.rs"),
+            include_str!("../game/options.rs"),
         ] {
-            keys.extend(
-                source
-                    .split('"')
-                    .filter(|part| part.starts_with("steam_room")),
-            );
+            keys.extend(source.split('"').filter(|part| {
+                part.trim_start_matches("settings.")
+                    .starts_with("steam_room")
+            }));
         }
         assert!(keys.len() > 30, "found {} keys", keys.len());
         for key in keys {

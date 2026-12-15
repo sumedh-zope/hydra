@@ -14,6 +14,7 @@
 //!   see an install as its own.
 //! - [`install`]: one install or update into a Steam library, with progress
 //!   and cancelling.
+//! - [`uninstall`]: removing an install the way the Steam client does.
 //!
 //! Launching stays with the Steam client: games built on Steamworks only
 //! start while Steam runs and is signed in to an account that owns them.
@@ -35,6 +36,7 @@ pub mod qr;
 pub mod runtime;
 pub mod session;
 pub mod stored;
+pub mod uninstall;
 
 pub use error::Error;
 pub use runtime::Cancel;

@@ -171,10 +171,7 @@ fn request(download: &Download) -> Result<install::Request, String> {
 /// Hydra's records of an app's Steam install (the installed manifests, for
 /// the next update's delta).
 pub fn state_dir(app_id: u32) -> PathBuf {
-    hydra_db::paths::native_user_data()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("steam")
-        .join(app_id.to_string())
+    hydra_downloads::removal::steam_state_dir(app_id)
 }
 
 /// A dry run with the mock account (`HYDRA_DEV_STEAM_ROOM_ACCOUNT`) has no
@@ -431,13 +428,31 @@ pub fn available() -> bool {
     steam_room::enabled_anywhere() && steam_room::signed().is_some()
 }
 
+/// The Steam library holding the app's appmanifest, if it is installed.
+pub fn library_of(app_id: u32) -> Option<PathBuf> {
+    let steam = hydra_core::steam_apps::steam_location()?;
+    let mut libraries = hydra_core::steam_apps::library_folders(&steam);
+    libraries.push(steam);
+    libraries
+        .into_iter()
+        .find(|library| hydra_steam::appmanifest::path(library, app_id).is_file())
+}
+
 /// UI thread: installs `app_id` through the queue. Err(code) when it can't
 /// (no Steam library); the caller falls back to `steam://install`.
 pub fn install_in_app(app_id: &str) -> Result<(), &'static str> {
+    queue(app_id, false)
+}
+
+/// Queues an install of `app_id`: into the library that already has it
+/// (an update, or with `verify` a repair), else the default one.
+fn queue(app_id: &str, verify: bool) -> Result<(), &'static str> {
     let app_id: u32 = app_id.parse().map_err(|_| "steam-invalid-download")?;
     let manager = super::downloads::manager().ok_or("steam-unavailable")?;
-    let library = default_library().ok_or("steam-not-installed")?;
-    let record = new_record(app_id, &library, false);
+    let library = library_of(app_id)
+        .or_else(default_library)
+        .ok_or("steam-not-installed")?;
+    let record = new_record(app_id, &library, verify);
     hydra_downloads::layout::put(&crate::app::db(), &record);
     manager.accept_prepared_steam(record);
     Ok(())
@@ -465,6 +480,51 @@ pub fn install(app_id: &str, cx: &mut gpui::App) {
     }
     super::checkout::open_external(&format!("steam://install/{app_id}"));
     super::steam_install_watch::watch_app_install(app_id);
+}
+
+/// UI thread: the game's "Update and repair": every file is checked
+/// against Steam's latest build and what's missing, changed or out of date
+/// downloads, through the queue.
+pub fn verify(app_id: &str, cx: &mut gpui::App) {
+    match queue(app_id, true) {
+        Ok(()) => crate::components::toast::success(
+            crate::app::tr("settings.steam_room_verify_started"),
+            cx,
+        ),
+        Err(code) => {
+            log::warn!("[steam] verify of {app_id} unavailable: {code}");
+            crate::components::toast::error(
+                crate::app::tr(&format!("settings.{}", steam_room::error_key(code))),
+                cx,
+            );
+        }
+    }
+}
+
+/// Blocking: uninstalls the app from the library that has it, as the Steam
+/// client would (see `hydra_steam::uninstall`). Err(code).
+pub fn uninstall_blocking(app_id: &str) -> Result<(), String> {
+    let app: u32 = app_id.parse().map_err(|_| "steam-invalid-download")?;
+    let library = library_of(app).ok_or("steam-not-installed")?;
+    if dry_run() {
+        log::info!(
+            "[steam] dry run: would uninstall {app} from {}",
+            library.display()
+        );
+        return Ok(());
+    }
+    hydra_steam::uninstall::uninstall(&library, app, &state_dir(app))
+        .map(|removed| {
+            log::info!(
+                "[steam] uninstalled {app}: {}",
+                removed
+                    .folder
+                    .as_deref()
+                    .map(|f| f.display().to_string())
+                    .unwrap_or_else(|| "no folder left".into())
+            );
+        })
+        .map_err(|e| e.code().to_string())
 }
 
 /// `HYDRA_DEV_STEAM_INSTALL=<appid>`: presses Install on Steam for that app
