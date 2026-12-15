@@ -32,6 +32,12 @@ pub enum Error {
     SteamBusy { app: u32 },
     #[error("cancelled")]
     Cancelled,
+    /// Steam refused a call (access denied).
+    #[error("Steam refused the request")]
+    Denied,
+    /// Steam's rate limit.
+    #[error("Steam's rate limit")]
+    RateLimited,
     /// The QR code wasn't approved before Steam ended its sessions.
     #[error("the QR code expired")]
     QrExpired,
@@ -57,6 +63,8 @@ impl Error {
             Error::NoCdnServers => "steam-no-cdn-servers",
             Error::SteamBusy { .. } => "steam-busy",
             Error::Cancelled => "cancelled",
+            Error::Denied => "steam-denied",
+            Error::RateLimited => "steam-rate-limited",
             Error::QrExpired => "steam-qr-expired",
             Error::Download(_) => "steam-download-failed",
             Error::Steam(_) => "steam-unavailable",
@@ -97,6 +105,12 @@ impl From<steamroom::Error> for Error {
             {
                 Error::SignInExpired
             }
+            steamroom::Error::Connection(ConnectionError::ServiceMethodFailed(
+                EResultError::AccessDenied,
+            )) => Error::Denied,
+            steamroom::Error::Connection(ConnectionError::ServiceMethodFailed(
+                EResultError::RateLimitExceeded,
+            )) => Error::RateLimited,
             steamroom::Error::Io(error) => Error::Io(error),
             other => Error::Steam(other.to_string()),
         }
@@ -112,6 +126,20 @@ mod tests {
         let error: Error = LoginError::LogonFailed(EResultError::Expired).into();
         assert!(matches!(error, Error::SignInExpired));
         assert_eq!(error.code(), "steam-sign-in-expired");
+    }
+
+    #[test]
+    fn steams_refusals_keep_their_meaning() {
+        let denied: Error = steamroom::Error::Connection(ConnectionError::ServiceMethodFailed(
+            EResultError::AccessDenied,
+        ))
+        .into();
+        assert!(matches!(denied, Error::Denied));
+        let limited: Error = steamroom::Error::Connection(ConnectionError::ServiceMethodFailed(
+            EResultError::RateLimitExceeded,
+        ))
+        .into();
+        assert_eq!(limited.code(), "steam-rate-limited");
     }
 
     #[test]

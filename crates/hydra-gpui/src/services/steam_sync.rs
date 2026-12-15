@@ -334,6 +334,67 @@ fn community_client() -> &'static reqwest::blocking::Client {
     })
 }
 
+/// Hydra's own Steam sign-in (services/steam_room.rs) for the store reads:
+/// a session opened on the first call and kept for the run.
+struct DeviceSteam {
+    account: hydra_steam::account::Account,
+    session: Mutex<Option<Result<Arc<hydra_steam::session::BlockingSession>, String>>>,
+}
+
+impl DeviceSteam {
+    fn signed_in() -> Option<Self> {
+        let account = super::steam_room::device_account()?;
+        account.steam_id?;
+        Some(DeviceSteam {
+            account,
+            session: Mutex::new(None),
+        })
+    }
+
+    fn session(&self) -> Result<Arc<hydra_steam::session::BlockingSession>, SteamError> {
+        let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let opened = slot.get_or_insert_with(|| {
+            hydra_steam::session::BlockingSession::open(&self.account)
+                .map(Arc::new)
+                .map_err(|error| {
+                    log::warn!(target: "steam-sync", "Hydra's Steam sign-in didn't open: {error}");
+                    error.code().to_string()
+                })
+        });
+        opened.clone().map_err(SteamError::Other)
+    }
+}
+
+impl hydra_core::steam_client_access::ServiceCalls for DeviceSteam {
+    fn steam_id64(&self) -> String {
+        self.account
+            .steam_id
+            .map(|id| id.to_string())
+            .unwrap_or_default()
+    }
+
+    fn call(&self, method: &str, body: &[u8]) -> Result<Vec<u8>, SteamError> {
+        let session = self.session()?;
+        session.call_service(method, body).map_err(|error| {
+            let status = match error {
+                hydra_steam::Error::Denied => 403,
+                hydra_steam::Error::RateLimited => 429,
+                hydra_steam::Error::Cancelled => return SteamError::Aborted,
+                other => return SteamError::Other(other.code().to_string()),
+            };
+            SteamError::Http {
+                status,
+                body: Value::Null,
+                retry_after_seconds: None,
+            }
+        })
+    }
+}
+
+fn sync_log(message: &str) {
+    log::info!(target: "steam-sync", "{message}");
+}
+
 impl SteamAccess for Steam {
     fn store_session(&self) -> Result<SteamStoreSession, SteamError> {
         let aborted = || self.aborted.load(Ordering::SeqCst);
@@ -640,6 +701,14 @@ pub fn start(origin: Origin) -> SteamSync {
             link_executables: &link,
             log: &log,
         };
+        let device = DeviceSteam::signed_in();
+        let access = hydra_core::steam_client_access::ClientFirst::new(
+            &access,
+            device
+                .as_ref()
+                .map(|d| d as &dyn hydra_core::steam_client_access::ServiceCalls),
+            &sync_log,
+        );
         run::run(&hydra, &access, &hooks);
         crate::ui_thread::invoke(|_| {
             ABORT.with(|a| *a.borrow_mut() = None);
@@ -851,6 +920,14 @@ fn collect_game_payload(
         link_executables: &link,
         log: &log,
     };
+    let device = DeviceSteam::signed_in();
+    let access = hydra_core::steam_client_access::ClientFirst::new(
+        &access,
+        device
+            .as_ref()
+            .map(|d| d as &dyn hydra_core::steam_client_access::ServiceCalls),
+        &sync_log,
+    );
     run::collect_game_sync_payload(&hydra, &access, &hooks, app)
 }
 

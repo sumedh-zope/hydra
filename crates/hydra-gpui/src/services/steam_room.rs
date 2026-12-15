@@ -24,11 +24,27 @@ use crate::app;
 /// The server's feature flag.
 pub const FLAG: &str = "steam-room";
 
-/// The switch: the environment variable first, then the flag.
+/// The switch: the environment variable first, then the flag (on the UI
+/// thread; worker threads read [`enabled_anywhere`]).
 pub fn enabled() -> bool {
-    decide(std::env::var("HYDRA_STEAM_ROOM").ok().as_deref(), || {
+    let on = decide(std::env::var("HYDRA_STEAM_ROOM").ok().as_deref(), || {
         features::enabled(FLAG)
-    })
+    });
+    SWITCH.store(on, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
+/// The switch as the UI thread last read it (at startup, then each time
+/// the flags load or the settings show it).
+static SWITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn enabled_anywhere() -> bool {
+    SWITCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The signed-in account, when the switch is on (any thread).
+pub fn device_account() -> Option<Account> {
+    enabled_anywhere().then(account).flatten()
 }
 
 fn decide(env: Option<&str>, flag: impl FnOnce() -> bool) -> bool {
@@ -82,7 +98,6 @@ pub fn signed() -> Option<Signed> {
     })
 }
 
-#[allow(dead_code)] // the installs (next phase) open their sessions with it
 /// The account with its token, for a Steam session (any thread). None when
 /// signed out, or when the token doesn't open on this machine any more.
 pub fn account() -> Option<Account> {

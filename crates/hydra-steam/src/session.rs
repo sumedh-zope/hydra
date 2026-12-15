@@ -93,6 +93,15 @@ impl Session {
         Ok(code.unwrap_or(0))
     }
 
+    /// A client service method call ("Player.GetOwnedGames#1"): the reply's
+    /// protobuf body. Steam refusing is [`Error::Denied`] or
+    /// [`Error::RateLimited`].
+    pub async fn call_service(&self, method: &str, body: &[u8]) -> Result<Vec<u8>> {
+        let _turn = self.turn.lock().await;
+        let reply = self.client.call_service_method(method, body).await?;
+        Ok(reply.body.to_vec())
+    }
+
     /// Download servers for this machine's region.
     pub async fn cdn_servers(&self) -> Result<Vec<CdnServer>> {
         let _turn = self.turn.lock().await;
@@ -118,6 +127,32 @@ impl Session {
                 None
             }
         }
+    }
+}
+
+/// A session for blocking callers (worker threads), opened once and used
+/// for several calls; each call waits its turn.
+pub struct BlockingSession {
+    session: Session,
+    steam_id: Option<u64>,
+}
+
+impl BlockingSession {
+    pub fn open(account: &crate::account::Account) -> Result<Self> {
+        let session =
+            crate::runtime::block_on(Session::open(&account.account_name, &account.refresh_token))?;
+        Ok(BlockingSession {
+            session,
+            steam_id: account.steam_id,
+        })
+    }
+
+    pub fn steam_id(&self) -> Option<u64> {
+        self.steam_id
+    }
+
+    pub fn call_service(&self, method: &str, body: &[u8]) -> Result<Vec<u8>> {
+        crate::runtime::block_on(self.session.call_service(method, body))
     }
 }
 

@@ -411,6 +411,8 @@ fn main() {
             services::collections::install(cx);
             services::game_menu::init(cx);
             services::features::load(cx);
+            // the cached flags until the request returns
+            services::steam_room::enabled();
             app::start_session(cx);
             services::gamification::install(cx);
             components::gamification::level_up::install(cx);
