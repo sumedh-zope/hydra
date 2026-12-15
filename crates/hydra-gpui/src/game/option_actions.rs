@@ -182,13 +182,14 @@ pub(crate) fn steam_target_remove_files(cx: &mut App) -> bool {
     let Some((_, title)) = with(|s| s.steam_target.clone()) else {
         return false;
     };
+    let key = steam_uninstall_text();
     let mut confirm = Confirm::new(
-        tr("game_details.steam_uninstall_title"),
+        tr(&format!("game_details.{key}_title")),
         tr_with(
-            "game_details.steam_uninstall_description",
+            &format!("game_details.{key}_description"),
             &[("game", title.into())],
         ),
-        tr("game_details.steam_uninstall_confirm"),
+        tr(&format!("game_details.{key}_confirm")),
         tr("game_details.cancel"),
         true,
         |_, cx| steam_uninstall(cx),
@@ -196,6 +197,18 @@ pub(crate) fn steam_target_remove_files(cx: &mut App) -> bool {
     confirm.delete_layout = true;
     modal::confirm(confirm, cx);
     true
+}
+
+/// The Steam uninstall confirmation's text keys (`game_details.<key>_title`,
+/// `_description`, `_confirm`): with Hydra's own Steam client on, Hydra
+/// removes the install itself, so the text says so instead of "Steam should
+/// open".
+pub(crate) fn steam_uninstall_text() -> &'static str {
+    if crate::services::steam_downloads::available() {
+        "steam_remove"
+    } else {
+        "steam_uninstall"
+    }
 }
 
 /// steam://uninstall/<appid> after re-checking the target.

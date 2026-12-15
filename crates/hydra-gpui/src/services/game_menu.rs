@@ -762,13 +762,14 @@ fn activated(id: &str, window: &mut Window, cx: &mut App) {
                         group.game.shop().to_string(),
                         group.game.object_id().to_string(),
                     );
+                    let key = crate::game::option_actions::steam_uninstall_text();
                     let mut confirm = Confirm::new(
-                        tr("game_details.steam_uninstall_title"),
+                        tr(&format!("game_details.{key}_title")),
                         tr_with(
-                            "game_details.steam_uninstall_description",
+                            &format!("game_details.{key}_description"),
                             &[("game", title.into())],
                         ),
-                        tr("game_details.steam_uninstall_confirm"),
+                        tr(&format!("game_details.{key}_confirm")),
                         tr("game_details.cancel"),
                         true,
                         move |_, cx| {
