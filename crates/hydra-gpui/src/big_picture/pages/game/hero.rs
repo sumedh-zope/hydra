@@ -20,6 +20,7 @@ use crate::big_picture::components::button::{Button, Size, Variant};
 use crate::big_picture::components::exact;
 use crate::big_picture::nav::{self, Handler, elements::Group, layout as nav_ids};
 use crate::big_picture::theme;
+use crate::game::steam_update::SteamHero;
 
 /// The hero's height.
 pub const HERO_HEIGHT: f32 = 620.;
@@ -230,6 +231,38 @@ fn library_game_action(
     }
 }
 
+/// Redraws Big Picture (a Steam update check answered).
+fn redraw_big_picture(cx: &mut gpui::App) {
+    if let Some(root) = crate::big_picture::root() {
+        root.update(cx, |_, cx| cx.notify());
+    }
+}
+
+/// The hero's Update: the update joins the queue, with Big Picture's toast.
+fn start_steam_update(app_id: &str, cx: &mut gpui::App) {
+    use crate::big_picture::components::toast;
+    use hydra_bp_data::toast::ToastOptions;
+    match crate::game::steam_update::start_update(app_id) {
+        Ok(()) => toast::show_success(
+            crate::app::tr("settings.steam_room_update_started"),
+            ToastOptions::default(),
+            cx,
+        ),
+        Err(code) => {
+            log::warn!("[steam] update of {app_id} unavailable: {code}");
+            toast::show_error(
+                crate::app::tr(&format!(
+                    "settings.{}",
+                    crate::services::steam_room::error_key(code)
+                )),
+                ToastOptions::default(),
+                cx,
+            );
+        }
+    }
+    redraw_big_picture(cx);
+}
+
 /// The game is downloading: active, or extracting.
 fn is_downloading(game: Option<&LibraryGame>) -> bool {
     game.is_some_and(hydra_core::library::is_downloading)
@@ -251,6 +284,12 @@ fn actions(props: &HeroProps, dominant: Option<Rgba>, window: &mut Window) -> An
         || game.is_some()
         || props.can_add_to_library;
     let catalog_actions = game.is_none() && props.can_add_to_library;
+    // a Steam update takes Launch's place: Update, then Play without
+    // updating in the download options' slot
+    let steam = game
+        .filter(|g| g.str("executablePath").is_some() && !props.is_game_running)
+        .and_then(|g| crate::game::steam_update::hero_state(g, redraw_big_picture));
+    let steam_offer = matches!(steam, Some(SteamHero::Available(_)));
     let show_favorite = game.is_some();
     let show_cloud = props.cloud.is_some();
     let last_right = props.sidebar_entry.clone();
@@ -264,7 +303,7 @@ fn actions(props: &HeroProps, dominant: Option<Rgba>, window: &mut Window) -> An
             .with(FocusDirection::Right, right)
             .with(FocusDirection::Down, down.clone())
     };
-    let primary_right = if catalog_actions {
+    let primary_right = if catalog_actions || steam_offer {
         item(ids::HERO_DOWNLOAD_OPTIONS_ID)
     } else if show_favorite {
         item(ids::HERO_OPEN_SETTINGS_ID)
@@ -272,7 +311,7 @@ fn actions(props: &HeroProps, dominant: Option<Rgba>, window: &mut Window) -> An
         last_right.clone()
     };
     let primary_overrides = overrides(home.clone(), primary_right);
-    let settings_left = if catalog_actions {
+    let settings_left = if catalog_actions || steam_offer {
         item(ids::HERO_DOWNLOAD_OPTIONS_ID)
     } else if has_primary {
         item(ids::HERO_PRIMARY_ACTION_ID)
@@ -332,6 +371,53 @@ fn actions(props: &HeroProps, dominant: Option<Rgba>, window: &mut Window) -> An
             None,
             options_button(show_favorite),
         )
+    } else if let (Some(state), Some(member)) = (&steam, game) {
+        match state {
+            SteamHero::Updating => (
+                Some(
+                    Button::new(
+                        ids::HERO_PRIMARY_ACTION_ID,
+                        crate::app::tr("game_details.epic_updating"),
+                    )
+                    .icon("download-simple", 24.)
+                    .disabled(true)
+                    .navigation_overrides(primary_overrides.clone()),
+                ),
+                None,
+                options_button(show_favorite),
+            ),
+            SteamHero::Available(_) => {
+                let app_id = member.object_id().to_string();
+                let mut update = Button::new(
+                    ids::HERO_PRIMARY_ACTION_ID,
+                    crate::app::tr("game_details.epic_update"),
+                )
+                .icon("download-simple", 24.)
+                .on_click(Handler::new(move |_, cx| start_steam_update(&app_id, cx)))
+                .navigation_overrides(primary_overrides.clone());
+                update.color = dominant;
+                let play_anyway = Button::new(
+                    ids::HERO_DOWNLOAD_OPTIONS_ID,
+                    crate::app::tr("game_details.epic_play_without_update"),
+                )
+                .variant(Variant::Secondary)
+                .icon("play-fill", 24.)
+                .on_click(play_handler)
+                .navigation_overrides(overrides(
+                    item(ids::HERO_PRIMARY_ACTION_ID),
+                    if show_favorite {
+                        item(ids::HERO_OPEN_SETTINGS_ID)
+                    } else {
+                        last_right.clone()
+                    },
+                ));
+                (
+                    Some(update),
+                    Some(play_anyway),
+                    options_button(show_favorite),
+                )
+            }
+        }
     } else if game.and_then(|g| g.str("executablePath")).is_some() || is_playable_classics {
         let mut launch = Button::new(ids::HERO_PRIMARY_ACTION_ID, exact("Launch Game"))
             .icon("play-fill", 24.)

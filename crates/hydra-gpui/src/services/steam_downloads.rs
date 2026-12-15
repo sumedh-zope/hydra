@@ -758,7 +758,7 @@ pub fn verify(app_id: &str, cx: &mut gpui::App) {
 /// UI thread: the hero's "Update": the installed game moves to Steam's
 /// latest build through the queue (only what changed downloads).
 pub fn update(app_id: &str, cx: &mut gpui::App) {
-    match queue(app_id, false, None) {
+    match crate::game::steam_update::start_update(app_id) {
         Ok(()) => crate::components::toast::success(
             crate::app::tr("settings.steam_room_update_started"),
             cx,
@@ -771,6 +771,12 @@ pub fn update(app_id: &str, cx: &mut gpui::App) {
             );
         }
     }
+}
+
+/// Queues the update of an installed `app_id` (a newer build, owned DLC
+/// it lacks). Err(code), for the caller's own toast.
+pub fn queue_update(app_id: &str) -> Result<(), &'static str> {
+    queue(app_id, false, None)
 }
 
 /// Queues the "Update and repair" of `app_id`. Err(code), for the caller's

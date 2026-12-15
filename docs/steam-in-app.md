@@ -18,7 +18,7 @@ before (`steam://install`, `steam://uninstall`, the OpenID sign-in).
 | Library sync | Reads go through the signed-in session first (when it's the linked account), the browser session after a failure. |
 | Install on Steam | The install joins the download queue (`Downloader::Steam`, 17): with more than one Steam library a menu (desktop) or one source per library (Big Picture) asks where, with each drive's free space; the files go straight there, then an `appmanifest_<id>.acf` makes the Steam client see the install as its own. Owned DLC with files of their own install with it: the store service (`StoreBrowse.GetItems` with the user's filters) says which DLC the account owns in a few calls, and a DLC the store doesn't know is checked by asking for one of its depot keys. It stops before downloading when the drive can't hold what's left to write, and follows the download speed limit live. A failure shows a toast with the reason; an expired sign-in opens the sign-in window. |
 | Game options › Danger zone › Update and repair (also Big Picture's game settings › Danger Zone) | Every file is checked against Steam's latest build, and what's missing, changed or out of date downloads. |
-| Game hero › Update | When Steam has a newer build than the appmanifest records, or the account owns DLC the install lacks (the store alone, no per-depot check) (checked with a short session, at most every 30 minutes per game), Update and Play without updating take Play's place; Updating… while the update runs. |
+| Game hero › Update (desktop and Big Picture) | When Steam has a newer build than the appmanifest records, or the account owns DLC the install lacks (the store alone, no per-depot check) (checked with a short session, at most every 30 minutes per game), Update and Play without updating take Play's place; Updating… while the update runs. |
 | Game options › Remove files | The folder the game's own appmanifest names (a plain folder name inside `steamapps/common` only), then the manifest. |
 | Play (a game in its Steam install) | Steam starts with `-silent` first when it isn't running, and the launch waits until it's up (a minute at most), so only the game appears. |
 
@@ -92,6 +92,7 @@ Team Fortress 2 for these.
 | --- | --- | --- |
 | 4.1 | Close Steam. In the game's `steamapps/appmanifest_<id>.acf`, lower `buildid` by one. Open its page in Hydra. | Update and Play without updating replace Play (it may take a few seconds). |
 | 4.2 | Press Update. | "Updating…" while it runs; the log says the unchanged depots are up to date and only changed files download. Then Play, and `buildid` is Steam's again. |
+| 4.2b | The same in Big Picture, with a gamepad: lower `buildid` again, open the game. | Update and Play without updating, then Options; right moves along them. Update shows a toast and becomes Updating…. |
 | 4.3 | Delete one file from the install folder. Options › Danger zone › Check files. | The file comes back; the Steam client still sees no update pending. |
 | 4.4 | The same from Big Picture: the game's settings › Danger Zone › Check files. | The same. |
 | 4.5 | Start an update in the Steam client itself, then press Check files in Hydra. | A toast: "Steam is updating this game right now. Try again once it's done." Steam's update is left alone. |

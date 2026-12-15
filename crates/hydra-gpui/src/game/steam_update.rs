@@ -91,7 +91,7 @@ fn dev_offer(installed: Option<u64>) -> Option<Option<Offer>> {
 }
 
 /// Forgets the app's check (its update was queued, or finished).
-pub fn forget(app_id: u32) {
+fn forget(app_id: u32) {
     CHECKS.with(|c| c.borrow_mut().remove(&app_id));
 }
 
@@ -119,104 +119,128 @@ fn updating(member: &LibraryGame) -> bool {
     update && (queued || hydra_core::library::is_downloading(member))
 }
 
+/// What a hero (desktop or Big Picture) shows for `member` in place of
+/// Play, starting an update check when none is fresh; `redraw` runs on the
+/// UI thread once it answers. None: Play (no update, or not known yet).
+pub(crate) fn hero_state(
+    member: &LibraryGame,
+    redraw: impl FnOnce(&mut gpui::App) + Send + 'static,
+) -> Option<SteamHero> {
+    if member.shop() != "steam" || member.flag("isDeleted") {
+        return None;
+    }
+    if updating(member) {
+        return Some(SteamHero::Updating);
+    }
+    offer(member, redraw).map(SteamHero::Available)
+}
+
+/// What an update would bring, when anything.
+fn offer(
+    member: &LibraryGame,
+    redraw: impl FnOnce(&mut gpui::App) + Send + 'static,
+) -> Option<Offer> {
+    let app_id: u32 = member.object_id().parse().ok()?;
+    if !steam_downloads::available() || hydra_core::library::is_downloading(member) {
+        return None;
+    }
+    let queued = member
+        .download()
+        .and_then(|d| d.get("queued"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    if queued {
+        return None;
+    }
+    let library = steam_downloads::library_of(app_id)?;
+    // Steam itself is updating it
+    if hydra_steam::appmanifest::read_state_flags(&library, app_id)
+        .is_some_and(|flags| flags & hydra_steam::appmanifest::STEAM_UPDATING != 0)
+    {
+        return None;
+    }
+    let installed = hydra_steam::update::installed_build(&library, app_id);
+    if let Some(offer) = dev_offer(installed) {
+        return offer;
+    }
+    let known = CHECKS.with(|c| c.borrow().get(&app_id).copied());
+    match known {
+        Some(Some(check)) if check.at.elapsed() < CHECK_EVERY => {
+            // against the appmanifest now (an update may have finished
+            // elsewhere since)
+            Offer::of(installed, check.latest, check.new_dlc)
+        }
+        Some(None) => None,
+        _ => {
+            check(app_id, library, installed, redraw);
+            None
+        }
+    }
+}
+
+fn check(
+    app_id: u32,
+    library: std::path::PathBuf,
+    installed: Option<u64>,
+    redraw: impl FnOnce(&mut gpui::App) + Send + 'static,
+) {
+    let Some(account) = crate::services::steam_room::device_account() else {
+        return;
+    };
+    CHECKS.with(|c| c.borrow_mut().insert(app_id, None));
+    ui_thread::spawn(
+        "steam-update-check",
+        move || {
+            hydra_steam::shared::with_shared(&account, |session| {
+                session.check_update(&library, app_id, "public")
+            })
+        },
+        move |result, cx| {
+            let (latest, new_dlc) = match result {
+                Ok(latest) => (latest.build, latest.new_dlc.len()),
+                Err(error) => {
+                    log::warn!("[steam] update check of {app_id}: {}", error.code());
+                    (None, 0)
+                }
+            };
+            if let Some(offer) = Offer::of(installed, latest, new_dlc) {
+                log::info!("[steam] {app_id}: update available {offer:?}");
+            }
+            CHECKS.with(|c| {
+                c.borrow_mut().insert(
+                    app_id,
+                    Some(Check {
+                        at: Instant::now(),
+                        latest,
+                        new_dlc,
+                    }),
+                )
+            });
+            redraw(cx);
+        },
+    );
+}
+
+/// The Update button's work: the check is dropped (the next one asks Steam
+/// again) and the update queued. Err(code) for the caller's toast.
+pub(crate) fn start_update(app_id: &str) -> Result<(), &'static str> {
+    if let Ok(app) = app_id.parse() {
+        forget(app);
+    }
+    steam_downloads::queue_update(app_id)
+}
+
 impl GamePage {
-    /// What the hero shows for a Steam game in place of Play, starting an
-    /// update check when none is fresh. None: Play (no update, or not
-    /// known yet).
+    /// The desktop hero's Steam state (see [`hero_state`]).
     pub(crate) fn steam_hero(
         &mut self,
         member: &LibraryGame,
         cx: &mut Context<Self>,
     ) -> Option<SteamHero> {
-        if member.shop() != "steam" || member.flag("isDeleted") {
-            return None;
-        }
-        if updating(member) {
-            return Some(SteamHero::Updating);
-        }
-        self.steam_update(member, cx).map(SteamHero::Available)
-    }
-
-    /// What an update would bring, when anything.
-    fn steam_update(&mut self, member: &LibraryGame, cx: &mut Context<Self>) -> Option<Offer> {
-        let app_id: u32 = member.object_id().parse().ok()?;
-        if !steam_downloads::available() || hydra_core::library::is_downloading(member) {
-            return None;
-        }
-        let queued = member
-            .download()
-            .and_then(|d| d.get("queued"))
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-        if queued {
-            return None;
-        }
-        let library = steam_downloads::library_of(app_id)?;
-        // Steam itself is updating it
-        if hydra_steam::appmanifest::read_state_flags(&library, app_id)
-            .is_some_and(|flags| flags & hydra_steam::appmanifest::STEAM_UPDATING != 0)
-        {
-            return None;
-        }
-        let installed = hydra_steam::update::installed_build(&library, app_id);
-        if let Some(offer) = dev_offer(installed) {
-            return offer;
-        }
-        let known = CHECKS.with(|c| c.borrow().get(&app_id).copied());
-        match known {
-            Some(Some(check)) if check.at.elapsed() < CHECK_EVERY => {
-                // against the appmanifest now (an update may have finished
-                // elsewhere since)
-                Offer::of(installed, check.latest, check.new_dlc)
-            }
-            Some(None) => None,
-            _ => {
-                self.check_steam_update(app_id, installed, cx);
-                None
-            }
-        }
-    }
-
-    fn check_steam_update(&mut self, app_id: u32, installed: Option<u64>, cx: &mut Context<Self>) {
-        let Some(account) = crate::services::steam_room::device_account() else {
-            return;
-        };
-        CHECKS.with(|c| c.borrow_mut().insert(app_id, None));
-        let Some(library) = steam_downloads::library_of(app_id) else {
-            return;
-        };
         let weak = cx.entity().downgrade();
-        ui_thread::spawn(
-            "steam-update-check",
-            move || {
-                hydra_steam::shared::with_shared(&account, |session| {
-                    session.check_update(&library, app_id, "public")
-                })
-            },
-            move |result, cx| {
-                let (latest, new_dlc) = match result {
-                    Ok(latest) => (latest.build, latest.new_dlc.len()),
-                    Err(error) => {
-                        log::warn!("[steam] update check of {app_id}: {}", error.code());
-                        (None, 0)
-                    }
-                };
-                if let Some(offer) = Offer::of(installed, latest, new_dlc) {
-                    log::info!("[steam] {app_id}: update available {offer:?}");
-                }
-                CHECKS.with(|c| {
-                    c.borrow_mut().insert(
-                        app_id,
-                        Some(Check {
-                            at: Instant::now(),
-                            latest,
-                            new_dlc,
-                        }),
-                    )
-                });
-                let _ = weak.update(cx, |_, cx| cx.notify());
-            },
-        );
+        hero_state(member, move |cx| {
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
     }
 
     pub(crate) fn render_steam_hero(
@@ -249,9 +273,6 @@ impl GamePage {
         );
         let update = crate::components::title_tip::title(update, offer.describe()).on_click(
             cx.listener(move |_: &mut GamePage, _, _, cx| {
-                if let Ok(app) = app_id.parse() {
-                    forget(app);
-                }
                 steam_downloads::update(&app_id, cx);
                 cx.notify();
             }),
