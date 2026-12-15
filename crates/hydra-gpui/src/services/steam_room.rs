@@ -31,6 +31,8 @@ pub fn enabled() -> bool {
         features::enabled(FLAG)
     });
     SWITCH.store(on, std::sync::atomic::Ordering::Relaxed);
+    // launches through Steam start it silently first
+    hydra_launch::steam_start::set_enabled(on);
     on
 }
 

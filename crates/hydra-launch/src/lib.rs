@@ -22,6 +22,7 @@ pub mod power_save;
 pub mod processes;
 pub mod shortcut;
 pub mod steam_protocol;
+pub mod steam_start;
 mod store_copies;
 pub mod tools;
 pub mod umu;
@@ -737,6 +738,8 @@ pub fn launch_game(
                 "Steam protocol launch delegates command wrappers to Steam settings: {key} mangohud {use_mangohud} gamemode {use_gamemode}"
             );
         }
+        // Hydra's own Steam client on: Steam starts without its window first
+        steam_start::ensure_running();
         match steam_protocol::dispatch(target, steam_protocol::open_external, |prefix| {
             log::warn!(
                 "Falling back from Steam protocol launch: {key} {executable} {}",
