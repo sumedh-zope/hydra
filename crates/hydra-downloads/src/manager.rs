@@ -21,7 +21,7 @@ mod torrent;
 pub use disk::{
     DiskSpace, DiskUsage, MINIMUM_FREE_DISK_SPACE_BYTES, disk_usage, download_disk_space,
 };
-pub use external::{ExternalProgress, ExternalTransfers};
+pub use external::{ExternalProgress, ExternalTransfers, Removal};
 pub use orchestrate::PlacementTarget;
 pub use resolve::TorrentFiles;
 pub use torrent::status::SEEDING as TORRENT_SEEDING;
@@ -249,7 +249,7 @@ fn is_http(downloader: Downloader) -> bool {
 }
 
 /// Epic and Steam: the app's own transfers ([`ExternalTransfers`]) run them.
-fn is_external(download: &Download) -> bool {
+pub(crate) fn is_external(download: &Download) -> bool {
     matches!(
         downloader_of(download),
         Some(Downloader::Epic | Downloader::Steam)

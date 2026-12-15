@@ -3,7 +3,9 @@
 //! own records of it.
 //!
 //! The folder removed is only ever the one the game's own appmanifest names
-//! (`installdir`), and only when that name is a single plain folder name
+//! (`installdir`), or for an install cancelled before it had one, the name
+//! Hydra's installer recorded first; and only when that name is a single
+//! plain folder name
 //! inside the library's `steamapps/common`: a manifest that points
 //! anywhere else (`..`, an absolute path, a nested path) removes nothing. A
 //! folder that is a link (symlink or junction) loses the link, never what
@@ -36,11 +38,24 @@ fn plain_folder_name(install_dir: &str) -> Option<&str> {
     }
 }
 
+/// The installer's note of the folder name, in Hydra's records.
+fn recorded_folder_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("install-folder")
+}
+
+/// Notes where an install puts its files, before any arrives.
+pub(crate) fn record_install_folder(state_dir: &Path, name: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(state_dir)?;
+    std::fs::write(recorded_folder_path(state_dir), name)
+}
+
 /// The game folder an uninstall would remove: `<library>/steamapps/common/
-/// <installdir>` from the app's manifest. Err when there's no manifest or
-/// it names anything but a plain folder.
-pub fn install_folder(library: &Path, app_id: u32) -> Result<PathBuf> {
+/// <installdir>` from the app's manifest, else the folder Hydra's installer
+/// noted in `state_dir`. Err when there's neither, or the name is anything
+/// but a plain folder.
+pub fn install_folder(library: &Path, app_id: u32, state_dir: &Path) -> Result<PathBuf> {
     let install_dir = appmanifest::read_field(library, app_id, "installdir")
+        .or_else(|| std::fs::read_to_string(recorded_folder_path(state_dir)).ok())
         .ok_or(Error::NotInstalled { app: app_id })?;
     let name = plain_folder_name(&install_dir).ok_or(Error::UnsafeInstallDir { app: app_id })?;
     Ok(library.join("steamapps").join("common").join(name))
@@ -54,7 +69,7 @@ pub fn uninstall(library: &Path, app_id: u32, state_dir: &Path) -> Result<Remove
     {
         return Err(Error::SteamBusy { app: app_id });
     }
-    let folder = install_folder(library, app_id)?;
+    let folder = install_folder(library, app_id, state_dir)?;
     let manifest = appmanifest::path(library, app_id);
 
     let removed_folder = match std::fs::symlink_metadata(&folder) {
@@ -226,6 +241,27 @@ mod tests {
         uninstall(&lib, 30, &lib.join("state")).unwrap();
         assert!(!lib.join("steamapps/common/Linked").exists());
         assert!(real.join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn a_cancelled_first_install_leaves_by_the_noted_folder() {
+        let lib = library("partial");
+        let state = lib.join("state");
+        record_install_folder(&state, "Half Done").unwrap();
+        let game = lib.join("steamapps/common/Half Done");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("part.bin"), b"x").unwrap();
+        let removed = uninstall(&lib, 50, &state).unwrap();
+        assert_eq!(removed.folder.as_deref(), Some(game.as_path()));
+        assert!(!game.exists() && !state.exists());
+
+        // a noted name is checked like a manifest's
+        record_install_folder(&state, "../../precious").unwrap();
+        assert_eq!(
+            uninstall(&lib, 50, &state).unwrap_err().code(),
+            "steam-unsafe-install-dir"
+        );
         let _ = std::fs::remove_dir_all(&lib);
     }
 

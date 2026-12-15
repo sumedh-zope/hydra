@@ -3902,7 +3902,6 @@ dependencies = [
  "hydra-archive",
  "hydra-core",
  "hydra-db",
- "hydra-steam",
  "log",
  "regex",
  "reqwest",

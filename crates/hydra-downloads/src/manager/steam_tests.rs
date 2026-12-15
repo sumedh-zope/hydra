@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Event, ExternalProgress, ExternalTransfers, Manager};
+use super::{Event, ExternalProgress, ExternalTransfers, Manager, Removal};
 use crate::layout::{self, Download};
 
 #[derive(Default)]
 struct Fake {
     starts: AtomicUsize,
     stops: AtomicUsize,
+    removals: Arc<AtomicUsize>,
     complete: AtomicBool,
     running: Mutex<Option<String>>,
 }
@@ -49,6 +50,17 @@ impl ExternalTransfers for Fake {
             is_downloading_metadata: false,
             is_checking_files: false,
         })
+    }
+
+    fn removal(&self, download: &Download, keep_update_files: bool) -> Option<Removal> {
+        assert!(!keep_update_files);
+        let id = layout::id(download);
+        let removals = self.removals.clone();
+        Some(Box::new(move |db| {
+            removals.fetch_add(1, Ordering::SeqCst);
+            crate::removal::forget_download(db, &id, None);
+            Ok(())
+        }))
     }
 
     fn stop(&self, id: &str) {
@@ -165,6 +177,46 @@ fn a_steam_record_without_the_downloader_fails_with_its_own_code() {
                 == Some("steam-unavailable")
         })
     });
+    drop(manager);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_steam_install_is_removed_by_the_steam_downloader() {
+    let dir = std::env::temp_dir().join(format!("hydra-steam-queue-remove-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Arc::new(hydra_db::Db::open(dir.join("db")).unwrap());
+    let manager = Manager::new(db.clone(), None, &dir, Box::new(|_| {}));
+    let epic = Arc::new(Fake::default());
+    let steam = Arc::new(Fake::default());
+    manager.set_epic_transfers(epic.clone());
+    manager.set_steam_transfers(steam.clone());
+
+    let mut done = record();
+    done.insert("status".into(), json!("complete"));
+    layout::put(&db, &done);
+    let removal = manager
+        .external_removal("steam:440", false)
+        .expect("the Steam downloader removes it");
+    removal(&db).unwrap();
+    assert_eq!(steam.removals.load(Ordering::SeqCst), 1);
+    assert_eq!(epic.removals.load(Ordering::SeqCst), 0);
+    assert!(layout::get(&db, "steam:440").is_none());
+
+    // a plain download isn't theirs; neither is a missing one
+    let mut plain = record();
+    plain.insert("downloader".into(), json!(1));
+    plain.insert("objectId".into(), json!("441"));
+    layout::put(&db, &plain);
+    assert!(manager.external_removal("steam:441", false).is_none());
+    assert!(manager.external_removal("steam:999", false).is_none());
+    // and the plain folder removal refuses an external record
+    layout::put(&db, &done);
+    assert_eq!(
+        crate::removal::delete_game_folder(&db, "steam:440", false).unwrap_err(),
+        "integration-unavailable"
+    );
     drop(manager);
     let _ = std::fs::remove_dir_all(&dir);
 }

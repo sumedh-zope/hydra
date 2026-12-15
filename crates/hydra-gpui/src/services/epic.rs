@@ -2574,9 +2574,10 @@ pub fn describe() -> String {
     )
 }
 
-/// The game folder's removal with its Epic branch: built on the UI thread,
-/// run on a worker. Epic installs lose the managed folder and Legendary's
-/// record; anything else is the plain folder removal.
+/// The game folder's removal: built on the UI thread, run on a worker. Epic
+/// and Steam installs leave through their downloader
+/// (`ExternalTransfers::removal`); anything else is the plain folder
+/// removal.
 pub fn removal(
     key: &str,
     delete_archive: bool,
@@ -2584,16 +2585,18 @@ pub fn removal(
     removal_with(key, delete_archive, false)
 }
 
-/// [`removal`], and with `keep_epic_update_files` a cancelled Epic update
-/// leaves the installed game alone.
+/// [`removal`], and with `keep_epic_update_files` a cancelled Epic or Steam
+/// update leaves the installed game alone.
 pub fn removal_with(
     key: &str,
     delete_archive: bool,
     keep_epic_update_files: bool,
 ) -> impl FnOnce(&Db) -> Result<(), String> + Send + 'static {
-    let epic = removal_context(key, keep_epic_update_files);
+    // an Epic or Steam install leaves through its downloader
+    let external = super::downloads::manager()
+        .and_then(|manager| manager.external_removal(key, keep_epic_update_files));
     let key = key.to_string();
-    move |db: &Db| match epic {
+    move |db: &Db| match external {
         Some(remove) => remove(db),
         None => hydra_downloads::removal::delete_game_folder(db, &key, delete_archive),
     }

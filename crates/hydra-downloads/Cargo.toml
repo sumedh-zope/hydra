@@ -11,7 +11,6 @@ log.workspace = true
 hydra-archive = { path = "../hydra-archive" }
 hydra-core = { path = "../hydra-core" }
 hydra-db = { path = "../hydra-db" }
-hydra-steam = { path = "../hydra-steam" }
 serde.workspace = true
 # float_roundtrip is enabled on the workspace serde_json entry (required by range_state.rs).
 serde_json.workspace = true

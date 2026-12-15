@@ -174,15 +174,10 @@ pub fn delete_game_folder(db: &Db, id: &str, delete_source_archive: bool) -> Res
     let Some(download) = db.get_in::<Map<String, Value>>(keys::DOWNLOADS, id) else {
         return Ok(());
     };
-    if download.get("downloader").and_then(Value::as_i64)
-        == Some(hydra_core::repacks::Downloader::Epic as i64)
-    {
-        return Err("TODO(downloads): removing Epic installations".into());
-    }
-    if download.get("downloader").and_then(Value::as_i64)
-        == Some(hydra_core::repacks::Downloader::Steam as i64)
-    {
-        return delete_steam_install(db, id, &download);
+    // Epic and Steam installs leave through their downloader
+    // (Manager::external_removal); here only when it can't
+    if crate::manager::is_external(&download) {
+        return Err("integration-unavailable".into());
     }
     let folder = folder_path(&download);
     if let Some(folder) = &folder {
@@ -201,6 +196,14 @@ pub fn delete_game_folder(db: &Db, id: &str, delete_source_archive: bool) -> Res
             log::error!("[deleteGameFolder] Failed to delete source archive {error}");
         }
     }
+    forget_download(db, id, folder.as_deref());
+    Ok(())
+}
+
+/// After an install's files are gone: the download record and its place
+/// in the queue go, and the game loses the executable, size and discs that
+/// were inside `folder` (all of them without one).
+pub fn forget_download(db: &Db, id: &str, folder: Option<&Path>) {
     let _ = db.delete_in(keys::DOWNLOADS, id);
     // the layout forgets it
     let downloads = layout::all(db);
@@ -248,56 +251,4 @@ pub fn delete_game_folder(db: &Db, id: &str, delete_source_archive: bool) -> Res
             }
         }
     });
-    Ok(())
-}
-
-/// Hydra's records of an app's in-app Steam install (the installed
-/// manifests, for the next update's delta): `<userData>/steam/<appid>`.
-pub fn steam_state_dir(app_id: u32) -> PathBuf {
-    hydra_db::paths::native_user_data()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("steam")
-        .join(app_id.to_string())
-}
-
-/// An in-app Steam install's record: the install leaves as the Steam client
-/// would remove it (the folder its appmanifest names, then the manifest),
-/// then the record. A folder that isn't safe to remove leaves everything.
-fn delete_steam_install(db: &Db, id: &str, download: &Map<String, Value>) -> Result<(), String> {
-    let steam = download.get("steam");
-    let app_id = steam
-        .and_then(|s| s.get("appId"))
-        .and_then(Value::as_u64)
-        .and_then(|a| u32::try_from(a).ok())
-        .or_else(|| text(download, "objectId").and_then(|o| o.parse().ok()))
-        .ok_or("steam-invalid-download")?;
-    let library = steam
-        .and_then(|s| s.get("library"))
-        .and_then(Value::as_str)
-        .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
-        .ok_or("steam-invalid-download")?;
-    let removed =
-        match hydra_steam::uninstall::uninstall(&library, app_id, &steam_state_dir(app_id)) {
-            Ok(removed) => removed.folder,
-            // the install is already gone (Steam removed it): the record goes
-            Err(hydra_steam::Error::NotInstalled { .. }) => None,
-            Err(error) => return Err(error.code().to_string()),
-        };
-    let _ = db.delete_in(keys::DOWNLOADS, id);
-    let downloads = layout::all(db);
-    layout::remove(db, id, &downloads);
-    let _ = hydra_core::library_actions::update_game_record(db, id, |game| {
-        game.insert("installerSizeInBytes".into(), Value::Null);
-        let executable = game
-            .get("executablePath")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if executable.is_empty() || removed.as_ref().is_none_or(|f| is_within(&executable, f)) {
-            game.insert("executablePath".into(), Value::Null);
-            game.insert("installedSizeInBytes".into(), Value::Null);
-        }
-    });
-    Ok(())
 }

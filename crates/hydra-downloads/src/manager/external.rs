@@ -12,6 +12,9 @@ use super::{Event, Manager, Progress, downloader_of, is_external};
 use crate::errors::DlError;
 use crate::layout::{self, Download};
 
+/// A prepared removal of an install, run on a worker with the database.
+pub type Removal = Box<dyn FnOnce(&hydra_db::Db) -> Result<(), String> + Send>;
+
 /// The live state of an external transfer.
 #[derive(Clone, Debug)]
 pub struct ExternalProgress {
@@ -36,6 +39,13 @@ pub trait ExternalTransfers: Send + Sync {
     ) -> Result<(), String>;
     /// None while nothing of it runs.
     fn progress(&self, download: &Download) -> Option<ExternalProgress>;
+    /// Removing the record's install, prepared on the caller's thread (the
+    /// UI thread: it may read state only that thread has) and run on a
+    /// worker: the files, the downloader's own records, then the download
+    /// record. With `keep_update_files` (the Downloads page's cancel of an
+    /// update) the installed game stays. None: nothing this downloader can
+    /// remove now (the plain folder removal doesn't apply either).
+    fn removal(&self, download: &Download, keep_update_files: bool) -> Option<Removal>;
     /// Cancels and waits until the transfer has stopped (Legendary's
     /// process tree, the Steam install's worker). Ignores an id it doesn't
     /// run.
@@ -92,6 +102,15 @@ impl Manager {
             Some(Downloader::Steam) => self.steam_transfers(),
             _ => self.epic_transfers(),
         }
+    }
+
+    /// The removal of `id`'s install by its downloader, when the record is
+    /// an Epic or Steam one (None: not one, or its downloader can't remove
+    /// it now). Prepare on the UI thread, run on a worker.
+    pub fn external_removal(&self, id: &str, keep_update_files: bool) -> Option<Removal> {
+        let download = layout::get(&self.db, id).filter(is_external)?;
+        self.transfers_for(&download)?
+            .removal(&download, keep_update_files)
     }
 
     /// Starts an Epic or Steam download on its downloader.

@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hydra_downloads::layout::Download;
-use hydra_downloads::manager::{ExternalProgress, ExternalTransfers};
+use hydra_downloads::manager::{ExternalProgress, ExternalTransfers, Removal};
 use hydra_steam::Cancel;
 use hydra_steam::install::{self, Outcome, Progress, Snapshot, Stage};
 use serde_json::{Value, json};
@@ -128,24 +128,8 @@ fn request(download: &Download) -> Result<install::Request, String> {
     let account = steam_room::device_account()
         .or_else(dry_run_account)
         .ok_or("steam-sign-in-required")?;
+    let (app_id, library) = target(download)?;
     let steam = own(download).ok_or("steam-invalid-download")?;
-    let app_id = steam
-        .get("appId")
-        .and_then(Value::as_u64)
-        .and_then(|id| u32::try_from(id).ok())
-        .or_else(|| {
-            download
-                .get("objectId")
-                .and_then(Value::as_str)
-                .and_then(|id| id.parse().ok())
-        })
-        .ok_or("steam-invalid-download")?;
-    let library = steam
-        .get("library")
-        .and_then(Value::as_str)
-        .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
-        .ok_or("steam-not-installed")?;
     let text = |key: &str, default: &str| {
         steam
             .get(key)
@@ -171,7 +155,10 @@ fn request(download: &Download) -> Result<install::Request, String> {
 /// Hydra's records of an app's Steam install (the installed manifests, for
 /// the next update's delta).
 pub fn state_dir(app_id: u32) -> PathBuf {
-    hydra_downloads::removal::steam_state_dir(app_id)
+    hydra_db::paths::native_user_data()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("steam")
+        .join(app_id.to_string())
 }
 
 /// A dry run with the mock account (`HYDRA_DEV_STEAM_ROOM_ACCOUNT`) has no
@@ -306,6 +293,63 @@ impl ExternalTransfers for Transfers {
     fn stop(&self, id: &str) {
         stop(id);
     }
+
+    /// As the Steam client removes a game (see `hydra_steam::uninstall`),
+    /// then the record. Cancelling an update or repair of an installed game
+    /// (`keep_update_files`) only takes the record off the queue.
+    fn removal(&self, download: &Download, keep_update_files: bool) -> Option<Removal> {
+        let id = hydra_downloads::layout::id(download);
+        let (app_id, library) = target(download).ok()?;
+        let update = own(download)
+            .and_then(|s| s.get("update"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        // read on the UI thread
+        let running = super::games::is_running_now(&id);
+        Some(Box::new(move |db: &hydra_db::Db| {
+            if keep_update_files && update {
+                let downloads = hydra_downloads::layout::all(db);
+                hydra_downloads::layout::remove(db, &id, &downloads);
+                return Ok(());
+            }
+            if running {
+                return Err("game-running".into());
+            }
+            stop(&id);
+            let folder =
+                match hydra_steam::uninstall::uninstall(&library, app_id, &state_dir(app_id)) {
+                    Ok(removed) => removed.folder,
+                    // nothing on disk (Steam removed it, or a dry run)
+                    Err(hydra_steam::Error::NotInstalled { .. }) => None,
+                    Err(error) => return Err(error.code().to_string()),
+                };
+            hydra_downloads::removal::forget_download(db, &id, folder.as_deref());
+            Ok(())
+        }))
+    }
+}
+
+/// The record's app and library.
+fn target(download: &Download) -> Result<(u32, PathBuf), &'static str> {
+    let steam = own(download).ok_or("steam-invalid-download")?;
+    let app_id = steam
+        .get("appId")
+        .and_then(Value::as_u64)
+        .and_then(|id| u32::try_from(id).ok())
+        .or_else(|| {
+            download
+                .get("objectId")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse().ok())
+        })
+        .ok_or("steam-invalid-download")?;
+    let library = steam
+        .get("library")
+        .and_then(Value::as_str)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .ok_or("steam-not-installed")?;
+    Ok((app_id, library))
 }
 
 /// Cancels the install of `id` (if it runs) and waits for its worker.
@@ -392,7 +436,8 @@ pub fn default_library() -> Option<PathBuf> {
 }
 
 /// A new queue record for installing `app_id` into `library`.
-pub fn new_record(app_id: u32, library: &Path, verify: bool) -> Download {
+/// `update`: the game is installed there already (an update or repair).
+pub fn new_record(app_id: u32, library: &Path, verify: bool, update: bool) -> Download {
     let common = library.join("steamapps").join("common");
     let record = json!({
         "shop": "steam",
@@ -417,6 +462,7 @@ pub fn new_record(app_id: u32, library: &Path, verify: bool) -> Download {
             "branch": "public",
             "language": "english",
             "verify": verify,
+            "update": update,
         },
     });
     record.as_object().cloned().unwrap_or_default()
@@ -449,10 +495,12 @@ pub fn install_in_app(app_id: &str) -> Result<(), &'static str> {
 fn queue(app_id: &str, verify: bool) -> Result<(), &'static str> {
     let app_id: u32 = app_id.parse().map_err(|_| "steam-invalid-download")?;
     let manager = super::downloads::manager().ok_or("steam-unavailable")?;
-    let library = library_of(app_id)
+    let installed = library_of(app_id);
+    let update = installed.is_some();
+    let library = installed
         .or_else(default_library)
         .ok_or("steam-not-installed")?;
-    let record = new_record(app_id, &library, verify);
+    let record = new_record(app_id, &library, verify, update);
     hydra_downloads::layout::put(&crate::app::db(), &record);
     manager.accept_prepared_external(record);
     Ok(())
@@ -600,7 +648,7 @@ mod tests {
     #[test]
     fn the_record_follows_the_install() {
         let library = Path::new("/games/steam");
-        let record = new_record(440, library, false);
+        let record = new_record(440, library, false, false);
         assert_eq!(record["downloader"], json!(STEAM_DOWNLOADER));
         assert_eq!(record["steam"]["appId"], json!(440));
         assert_eq!(hydra_downloads::layout::id(&record), "steam:440");
@@ -643,7 +691,7 @@ mod tests {
 
     #[test]
     fn a_record_without_an_account_does_not_start() {
-        let record = new_record(440, Path::new("/games/steam"), false);
+        let record = new_record(440, Path::new("/games/steam"), false, false);
         assert_eq!(request(&record).unwrap_err(), "steam-sign-in-required");
     }
 }

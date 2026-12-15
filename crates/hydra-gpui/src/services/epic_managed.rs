@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use hydra_db::keys;
 use hydra_downloads::layout::{self, Download};
-use hydra_downloads::manager::{ExternalProgress, ExternalTransfers};
+use hydra_downloads::manager::{ExternalProgress, ExternalTransfers, Removal};
 use hydra_epic::cloud_saves::{CloudSaveState, CloudSaves, SaveHost};
 use hydra_epic::download::{DownloadHost, DownloadService};
 use hydra_epic::error::Result;
@@ -342,6 +342,12 @@ impl ExternalTransfers for Transfers {
         if let Some(managed) = managed() {
             managed.downloads.stop(Some(id));
         }
+    }
+
+    /// The managed folder and Legendary's record of it (see
+    /// [`epic::removal_context`]).
+    fn removal(&self, download: &Download, keep_update_files: bool) -> Option<Removal> {
+        epic::removal_context(&layout::id(download), keep_update_files)
     }
 }
 

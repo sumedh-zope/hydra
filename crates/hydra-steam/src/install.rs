@@ -317,6 +317,11 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
 
     progress.set_stage(Stage::Preparing);
     let details = AppDetails::parse(app, &session.app_info(app).await?);
+    // where the files go, before any arrives: a cancelled first install can
+    // still be removed (it has no appmanifest yet)
+    if let Some(name) = install_dir(&request.library, &details).file_name() {
+        crate::uninstall::record_install_folder(&request.state_dir, &name.to_string_lossy())?;
+    }
     let os = details.install_os();
     let target = Target {
         os,
