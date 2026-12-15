@@ -1,0 +1,131 @@
+//! A signed-in Steam connection, opened from a saved refresh token for one
+//! operation (an install's setup, a library read) and dropped after it.
+//!
+//! Short sessions keep this simple: steamroom sends no heartbeats on its
+//! own, and signing in again with a refresh token takes about a second.
+//! Requests on one session take turns (see the crate docs).
+
+use steamroom::apps::AccessToken;
+use steamroom::cdn::server::CdnServer;
+use steamroom::client::{LoggedIn, SteamClient};
+use steamroom::depot::{AppId, CellId, DepotId, DepotKey, ManifestId};
+use steamroom::types::key_value::{self, KeyValue};
+use steamroom_client::login::LoginBuilder;
+
+use crate::account::DEVICE_NAME;
+use crate::{Error, Result};
+
+pub struct Session {
+    client: SteamClient<LoggedIn>,
+    turn: tokio::sync::Mutex<()>,
+}
+
+/// A CDN auth token for one server, when the depot needs one.
+pub type CdnAuthToken = Option<String>;
+
+impl Session {
+    /// Signs in with a refresh token. [`Error::SignInExpired`] means the
+    /// token is no good any more and the user signs in again.
+    pub async fn open(account_name: &str, refresh_token: &str) -> Result<Self> {
+        let client = LoginBuilder::new()
+            .device_name(DEVICE_NAME)
+            .with_refresh_token(account_name, refresh_token)
+            .login()
+            .await?;
+        Ok(Session {
+            client,
+            turn: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// The app's product info as a KeyValue tree (its `appinfo` root).
+    pub async fn app_info(&self, app: u32) -> Result<KeyValue> {
+        let _turn = self.turn.lock().await;
+        let app_id = AppId(app);
+        let token = self
+            .client
+            .pics_get_access_tokens(&[app_id])
+            .await?
+            .into_iter()
+            .find(|token| token.app_id == app_id)
+            // apps without an access token are read with token 0
+            .unwrap_or(AccessToken { app_id, token: 0 });
+        let info = self
+            .client
+            .pics_get_product_info(&[token])
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(Error::NoAppInfo { app })?;
+        let data = info.kv_data.ok_or(Error::NoAppInfo { app })?;
+        parse_product_info(&data).ok_or(Error::NoAppInfo { app })
+    }
+
+    /// The depot's decryption key. [`Error::NotOwned`] when the account
+    /// doesn't own it.
+    pub async fn depot_key(&self, app: u32, depot: u32) -> Result<DepotKey> {
+        let _turn = self.turn.lock().await;
+        Ok(self
+            .client
+            .get_depot_decryption_key(DepotId(depot), AppId(app))
+            .await?)
+    }
+
+    /// The code the CDN wants for this manifest (0 when it wants none).
+    pub async fn manifest_request_code(
+        &self,
+        app: u32,
+        depot: u32,
+        manifest: u64,
+        branch: &str,
+    ) -> Result<u64> {
+        let _turn = self.turn.lock().await;
+        let code = self
+            .client
+            .get_manifest_request_code(
+                AppId(app),
+                DepotId(depot),
+                ManifestId(manifest),
+                Some(branch),
+                None,
+            )
+            .await?;
+        Ok(code.unwrap_or(0))
+    }
+
+    /// Download servers for this machine's region.
+    pub async fn cdn_servers(&self) -> Result<Vec<CdnServer>> {
+        let _turn = self.turn.lock().await;
+        let servers = self.client.get_cdn_servers(CellId(0), Some(20)).await?;
+        if servers.is_empty() {
+            return Err(Error::NoCdnServers);
+        }
+        Ok(servers)
+    }
+
+    /// The CDN auth token for a depot on `host`. Most depots need none;
+    /// Steam answers those with an error, read here as None.
+    pub async fn cdn_auth_token(&self, app: u32, depot: u32, host: &str) -> CdnAuthToken {
+        let _turn = self.turn.lock().await;
+        match self
+            .client
+            .get_cdn_auth_token(AppId(app), DepotId(depot), host)
+            .await
+        {
+            Ok(token) => token.token,
+            Err(error) => {
+                log::debug!("[steam] no CDN auth token for depot {depot}: {error}");
+                None
+            }
+        }
+    }
+}
+
+/// PICS app data is binary KeyValues (first byte 0) or text.
+pub fn parse_product_info(data: &[u8]) -> Option<KeyValue> {
+    if data.first() == Some(&0) {
+        return key_value::parse_binary_kv(data).ok();
+    }
+    let text = String::from_utf8_lossy(data);
+    key_value::parse_text_kv(text.trim_matches('\0')).ok()
+}

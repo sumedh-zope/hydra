@@ -1,0 +1,593 @@
+//! One install or update of a Steam game into a Steam library, the way the
+//! Steam client lays it out: the files in `steamapps/common/<installdir>`,
+//! then `steamapps/appmanifest_<id>.acf` ([`crate::appmanifest`]).
+//!
+//! 1. **Connecting**: a session from the saved refresh token.
+//! 2. **Preparing**: the product info, the depots to install, and for each
+//!    its key, manifest request code and manifest; the download servers.
+//!    The session is dropped after this: the files come over HTTP.
+//! 3. **Downloading**: steamroom-client's depot jobs, one depot after
+//!    another. A depot Hydra installed before is updated against its old
+//!    manifest (only changed chunks download, removed files go); without one
+//!    (a first install, or a game Steam installed) existing files are
+//!    checked and kept when they match.
+//! 4. **Finishing**: the staging folder goes and the appmanifest is written.
+//!
+//! What Hydra knows about its installs (the manifests per depot, the raw
+//! manifests for delta updates) lives in `state_dir`, never in the game's
+//! folder. Cancelling ([`Cancel`]) stops between chunks; the next run picks
+//! up from the files already written.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use steamroom::cdn::{CdnClient, CdnServerPool};
+use steamroom::depot::manifest::DepotManifest;
+use steamroom::depot::{DepotId, DepotKey, ManifestId};
+use steamroom_client::download::{CdnChunkFetcher, DepotJob, OldChunkLoc};
+use steamroom_client::event::DownloadEvent;
+use steamroom_client::manifest::parse_cdn_manifest;
+
+use crate::app_info::{AppDetails, Os, Target};
+use crate::appmanifest::{self, AppManifest, InstalledDepot};
+use crate::runtime::{Cancel, block_on};
+use crate::session::Session;
+use crate::{Error, Result};
+
+/// What to install.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub app_id: u32,
+    pub account_name: String,
+    pub refresh_token: String,
+    pub steam_id: Option<u64>,
+    /// The Steam library folder (the one holding `steamapps`).
+    pub library: PathBuf,
+    /// Hydra's own folder for this app's install records.
+    pub state_dir: PathBuf,
+    pub branch: String,
+    /// Steam's language name ("english", ...).
+    pub language: String,
+    /// DLC app ids the account owns; their depots install too.
+    pub owned_dlc: HashSet<u32>,
+    /// Check every existing file against the manifest (repair).
+    pub verify: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Stage {
+    Connecting = 0,
+    Preparing = 1,
+    Downloading = 2,
+    Finishing = 3,
+    Done = 4,
+}
+
+impl Stage {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Stage::Connecting,
+            1 => Stage::Preparing,
+            2 => Stage::Downloading,
+            3 => Stage::Finishing,
+            _ => Stage::Done,
+        }
+    }
+}
+
+/// An install's live progress, shared with whoever polls it (the download
+/// queue reads it every 2 seconds).
+#[derive(Debug)]
+pub struct Progress {
+    stage: AtomicU8,
+    bytes_done: AtomicU64,
+    bytes_total: AtomicU64,
+    files_done: AtomicU64,
+    files_total: AtomicU64,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Progress {
+            stage: AtomicU8::new(Stage::Connecting as u8),
+            bytes_done: AtomicU64::new(0),
+            bytes_total: AtomicU64::new(0),
+            files_done: AtomicU64::new(0),
+            files_total: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub stage: Stage,
+    /// Bytes in place: downloaded, or found correct on disk.
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+}
+
+impl Snapshot {
+    /// 0..=1
+    pub fn fraction(&self) -> f64 {
+        if self.stage == Stage::Done {
+            return 1.0;
+        }
+        if self.bytes_total == 0 {
+            return 0.0;
+        }
+        (self.bytes_done as f64 / self.bytes_total as f64).min(1.0)
+    }
+}
+
+impl Progress {
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            stage: Stage::from_u8(self.stage.load(Ordering::Relaxed)),
+            bytes_done: self.bytes_done.load(Ordering::Relaxed),
+            bytes_total: self.bytes_total.load(Ordering::Relaxed),
+            files_done: self.files_done.load(Ordering::Relaxed),
+            files_total: self.files_total.load(Ordering::Relaxed),
+        }
+    }
+
+    fn set_stage(&self, stage: Stage) {
+        self.stage.store(stage as u8, Ordering::Relaxed);
+    }
+
+    /// Applies one steamroom-client event. `sizes` maps the depot's file
+    /// names to their sizes, for the files found complete on disk.
+    fn apply(&self, event: &DownloadEvent, sizes: &HashMap<String, u64>) {
+        match event {
+            DownloadEvent::ChunkCompleted { bytes } => {
+                self.bytes_done.fetch_add(*bytes, Ordering::Relaxed);
+            }
+            DownloadEvent::FileSkipped { filename } => {
+                let size = sizes.get(filename).copied().unwrap_or(0);
+                self.bytes_done.fetch_add(size, Ordering::Relaxed);
+                self.files_done.fetch_add(1, Ordering::Relaxed);
+            }
+            DownloadEvent::FileCompleted { .. } => {
+                self.files_done.fetch_add(1, Ordering::Relaxed);
+            }
+            DownloadEvent::ChunkFailed { error } => {
+                log::warn!("[steam] chunk failed, retrying: {error}");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A finished install.
+#[derive(Clone, Debug)]
+pub struct Outcome {
+    pub install_dir: PathBuf,
+    pub appmanifest: PathBuf,
+    pub build_id: u64,
+    pub size: u64,
+    pub depots: Vec<InstalledDepot>,
+}
+
+/// A depot ready to download.
+struct Plan {
+    depot: u32,
+    manifest_id: u64,
+    key: DepotKey,
+    manifest: DepotManifest,
+    dlc_app_id: Option<u32>,
+}
+
+/// Hydra's record of an app's installed depots, in `state_dir/state.json`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct InstallState {
+    /// Depot to the manifest installed (complete) in it.
+    installed: BTreeMap<u32, u64>,
+}
+
+impl InstallState {
+    fn path(state_dir: &Path) -> PathBuf {
+        state_dir.join("state.json")
+    }
+
+    fn load(state_dir: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(Self::path(state_dir)) else {
+            return Self::default();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Self::default();
+        };
+        let installed = value
+            .get("installed")
+            .and_then(|v| v.as_object())
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(depot, manifest)| {
+                        Some((depot.parse().ok()?, manifest.as_str()?.parse().ok()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        InstallState { installed }
+    }
+
+    fn save(&self, state_dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(state_dir)?;
+        let installed: serde_json::Map<String, serde_json::Value> = self
+            .installed
+            .iter()
+            // manifest ids are u64: strings keep them exact in any JSON reader
+            .map(|(depot, manifest)| (depot.to_string(), manifest.to_string().into()))
+            .collect();
+        let text = serde_json::to_string_pretty(&serde_json::json!({ "installed": installed }))
+            .map_err(std::io::Error::other)?;
+        let temporary = state_dir.join("state.json.tmp");
+        std::fs::write(&temporary, text)?;
+        std::fs::rename(temporary, Self::path(state_dir))
+    }
+}
+
+fn manifest_cache_path(state_dir: &Path, depot: u32, manifest: u64) -> PathBuf {
+    state_dir
+        .join("manifests")
+        .join(format!("{depot}_{manifest}.zip"))
+}
+
+fn read_cached_manifest(state_dir: &Path, depot: u32, manifest: u64) -> Option<DepotManifest> {
+    let bytes = std::fs::read(manifest_cache_path(state_dir, depot, manifest)).ok()?;
+    parse_cdn_manifest(&bytes).ok()
+}
+
+fn decrypted(mut manifest: DepotManifest, key: &DepotKey) -> DepotManifest {
+    if manifest.filenames_encrypted
+        && let Err(error) = manifest.decrypt_filenames(key)
+    {
+        log::warn!("[steam] couldn't decrypt the manifest's file names: {error}");
+    }
+    manifest
+}
+
+/// Each old file's chunks and where they sit, so unchanged chunks are
+/// reused from disk (steamroom-client's delta update).
+fn old_file_layouts(old: &DepotManifest) -> HashMap<String, Vec<OldChunkLoc>> {
+    let mut map = HashMap::with_capacity(old.files.len());
+    for file in old.files.iter().filter(|f| !f.chunks.is_empty()) {
+        let mut running = 0u64;
+        let chunks = file
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let offset = chunk.offset.unwrap_or(running);
+                running = offset + u64::from(chunk.uncompressed_size);
+                OldChunkLoc {
+                    id: chunk.id.clone(),
+                    offset,
+                    size: chunk.uncompressed_size,
+                }
+            })
+            .collect();
+        map.insert(file.normalized_path(), chunks);
+    }
+    map
+}
+
+fn manifest_size(manifest: &DepotManifest) -> u64 {
+    manifest.files.iter().map(|f| f.size).sum()
+}
+
+/// Steam's appmanifest flags while the Steam client works on an app: update
+/// started (256), paused (512), running (1024).
+const STEAM_UPDATING: u32 = 256 | 512 | 1024;
+
+/// The install folder in the library.
+pub fn install_dir(library: &Path, details: &AppDetails) -> PathBuf {
+    let folder = if details.install_dir.is_empty() {
+        details.app_id.to_string()
+    } else {
+        details.install_dir.clone()
+    };
+    library.join("steamapps").join("common").join(folder)
+}
+
+/// Installs or updates the app, blocking the calling thread.
+pub fn install(request: &Request, progress: &Arc<Progress>, cancel: &Cancel) -> Result<Outcome> {
+    block_on(cancel.run(run(request.clone(), progress.clone())))
+}
+
+async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
+    let app = request.app_id;
+    if appmanifest::read_state_flags(&request.library, app)
+        .is_some_and(|flags| flags & STEAM_UPDATING != 0)
+    {
+        return Err(Error::SteamBusy { app });
+    }
+
+    progress.set_stage(Stage::Connecting);
+    let session = Session::open(&request.account_name, &request.refresh_token).await?;
+
+    progress.set_stage(Stage::Preparing);
+    let details = AppDetails::parse(app, &session.app_info(app).await?);
+    let os = details.install_os();
+    let target = Target {
+        os,
+        arch: "64",
+        language: request.language.clone(),
+        branch: request.branch.clone(),
+    };
+    let selected = details.select(&target, &request.owned_dlc);
+    if selected.is_empty() {
+        return Err(Error::NoDepots {
+            app,
+            branch: request.branch.clone(),
+        });
+    }
+    let dlc_of: HashMap<u32, Option<u32>> = details
+        .depots
+        .iter()
+        .map(|d| (d.id, d.dlc_app_id))
+        .collect();
+    let servers = session.cdn_servers().await?;
+    let first_host = servers[0].host.clone();
+    let cdn = CdnClient::new()?;
+    let pool = CdnServerPool::new(servers.clone());
+    let mut plans = Vec::with_capacity(selected.len());
+    let mut auth_tokens = HashMap::new();
+    for choice in &selected {
+        let key = session.depot_key(app, choice.depot).await?;
+        let auth = session.cdn_auth_token(app, choice.depot, &first_host).await;
+        let manifest = match read_cached_manifest(&request.state_dir, choice.depot, choice.manifest)
+        {
+            Some(manifest) => manifest,
+            None => {
+                let code = session
+                    .manifest_request_code(app, choice.depot, choice.manifest, &request.branch)
+                    .await?;
+                let raw = cdn
+                    .download_manifest_pooled(
+                        &pool,
+                        DepotId(choice.depot),
+                        ManifestId(choice.manifest),
+                        code,
+                        auth.as_deref(),
+                    )
+                    .await?;
+                let path = manifest_cache_path(&request.state_dir, choice.depot, choice.manifest);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&path, &raw)?;
+                parse_cdn_manifest(&raw).map_err(|e| Error::Steam(e.to_string()))?
+            }
+        };
+        auth_tokens.insert(choice.depot, auth);
+        plans.push(Plan {
+            depot: choice.depot,
+            manifest_id: choice.manifest,
+            manifest: decrypted(manifest, &key),
+            key,
+            dlc_app_id: dlc_of.get(&choice.depot).copied().flatten(),
+        });
+    }
+    drop(session);
+
+    progress.set_stage(Stage::Downloading);
+    progress.bytes_total.store(
+        plans.iter().map(|p| manifest_size(&p.manifest)).sum(),
+        Ordering::Relaxed,
+    );
+    progress.files_total.store(
+        plans.iter().map(|p| p.manifest.files.len() as u64).sum(),
+        Ordering::Relaxed,
+    );
+    let install_dir = install_dir(&request.library, &details);
+    std::fs::create_dir_all(&install_dir)?;
+    let mut state = InstallState::load(&request.state_dir);
+    let mut installed = Vec::with_capacity(plans.len());
+    for plan in &plans {
+        let old = state
+            .installed
+            .get(&plan.depot)
+            .filter(|old| **old != plan.manifest_id)
+            .and_then(|old| read_cached_manifest(&request.state_dir, plan.depot, *old))
+            .map(|old| decrypted(old, &plan.key));
+        let known = state.installed.contains_key(&plan.depot);
+        let fetcher = CdnChunkFetcher::new(
+            CdnClient::new()?,
+            CdnServerPool::new(servers.clone()),
+            auth_tokens.get(&plan.depot).cloned().flatten(),
+        );
+        let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut job = DepotJob::builder()
+            .depot_id(DepotId(plan.depot))
+            .depot_key(plan.key.clone())
+            .install_dir(install_dir.clone())
+            // without a record of what's on disk, check the files there
+            .verify(request.verify || !known)
+            .event_sender(events);
+        if let Some(old) = &old {
+            job = job
+                .old_manifest_files(old.files.iter().map(|f| f.normalized_path()).collect())
+                .old_file_layouts(old_file_layouts(old));
+        }
+        let job = job
+            .build()
+            .map_err(|e| Error::Download(format!("depot {}: {e}", plan.depot)))?;
+        let sizes: HashMap<String, u64> = plan
+            .manifest
+            .files
+            .iter()
+            .map(|f| (f.filename.clone(), f.size))
+            .collect();
+        let watcher = {
+            let progress = progress.clone();
+            tokio::spawn(async move {
+                while let Some(event) = receiver.recv().await {
+                    progress.apply(&event, &sizes);
+                }
+            })
+        };
+        // the record says "not installed" while files change
+        state.installed.remove(&plan.depot);
+        state.save(&request.state_dir)?;
+        let result = job.download(&plan.manifest, Arc::new(fetcher)).await;
+        drop(job);
+        let _ = watcher.await;
+        let stats =
+            result.map_err(|report| Error::Download(format!("depot {}: {report}", plan.depot)))?;
+        log::info!(
+            "[steam] depot {} of {app}: {} files written, {} kept, {} removed",
+            plan.depot,
+            stats.files_completed,
+            stats.files_skipped,
+            stats.files_removed
+        );
+        state.installed.insert(plan.depot, plan.manifest_id);
+        state.save(&request.state_dir)?;
+        installed.push(InstalledDepot {
+            depot: plan.depot,
+            manifest: plan.manifest_id,
+            size: manifest_size(&plan.manifest),
+            dlc_app_id: plan.dlc_app_id,
+        });
+    }
+
+    progress.set_stage(Stage::Finishing);
+    // steamroom-client stages files under the install folder
+    let staging = install_dir.join(".DepotDownloader");
+    if staging.exists()
+        && let Err(error) = std::fs::remove_dir_all(&staging)
+    {
+        log::warn!("[steam] couldn't remove {}: {error}", staging.display());
+    }
+    let size = installed.iter().map(|d| d.size).sum();
+    let build_id = details.build_id(&request.branch).unwrap_or(0);
+    let manifest = AppManifest {
+        app_id: app,
+        name: details.name.clone(),
+        install_dir: install_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        build_id,
+        size_on_disk: size,
+        last_owner: request.steam_id,
+        last_updated: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        language: request.language.clone(),
+        branch: request.branch.clone(),
+        depots: installed.clone(),
+        platform_override: (cfg!(target_os = "linux") && os == Os::Windows).then_some(Os::Windows),
+    };
+    let appmanifest = manifest.write(&request.library)?;
+    progress.set_stage(Stage::Done);
+    Ok(Outcome {
+        install_dir,
+        appmanifest,
+        build_id,
+        size,
+        depots: installed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hydra-steam-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        dir
+    }
+
+    #[test]
+    fn the_install_record_round_trips_large_manifest_ids() {
+        let dir = temp_dir("state");
+        let state = InstallState {
+            installed: BTreeMap::from([(621, u64::MAX - 7), (622, 5)]),
+        };
+        state.save(&dir).unwrap();
+        assert_eq!(InstallState::load(&dir), state);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_or_broken_record_is_empty() {
+        let dir = temp_dir("broken");
+        assert_eq!(InstallState::load(&dir), InstallState::default());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(InstallState::path(&dir), "{ not json").unwrap();
+        assert_eq!(InstallState::load(&dir), InstallState::default());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn progress_counts_downloaded_and_kept_bytes() {
+        let progress = Progress::default();
+        progress.bytes_total.store(1000, Ordering::Relaxed);
+        progress.set_stage(Stage::Downloading);
+        let sizes = HashMap::from([("bin/game.exe".to_string(), 600)]);
+        progress.apply(&DownloadEvent::ChunkCompleted { bytes: 300 }, &sizes);
+        progress.apply(
+            &DownloadEvent::FileSkipped {
+                filename: "bin/game.exe".into(),
+            },
+            &sizes,
+        );
+        let snapshot = progress.snapshot();
+        assert_eq!(snapshot.bytes_done, 900);
+        assert_eq!(snapshot.files_done, 1);
+        assert!((snapshot.fraction() - 0.9).abs() < 1e-9);
+        progress.set_stage(Stage::Done);
+        assert_eq!(progress.snapshot().fraction(), 1.0);
+    }
+
+    #[test]
+    fn the_install_folder_falls_back_to_the_app_id() {
+        let library = Path::new("/games");
+        let mut details = AppDetails {
+            app_id: 620,
+            ..Default::default()
+        };
+        assert_eq!(
+            install_dir(library, &details),
+            Path::new("/games/steamapps/common/620")
+        );
+        details.install_dir = "Portal 2".into();
+        assert_eq!(
+            install_dir(library, &details),
+            Path::new("/games/steamapps/common/Portal 2")
+        );
+    }
+
+    #[test]
+    fn steam_working_on_an_app_blocks_the_install() {
+        let library = temp_dir("busy");
+        std::fs::create_dir_all(library.join("steamapps")).unwrap();
+        std::fs::write(
+            appmanifest::path(&library, 620),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"620\"\n\t\"StateFlags\"\t\t\"1026\"\n}\n",
+        )
+        .unwrap();
+        let request = Request {
+            app_id: 620,
+            account_name: "a".into(),
+            refresh_token: "t".into(),
+            steam_id: None,
+            library: library.clone(),
+            state_dir: library.join("state"),
+            branch: "public".into(),
+            language: "english".into(),
+            owned_dlc: HashSet::new(),
+            verify: false,
+        };
+        let result = install(&request, &Arc::new(Progress::default()), &Cancel::new());
+        assert!(matches!(result, Err(Error::SteamBusy { app: 620 })));
+        std::fs::remove_dir_all(&library).ok();
+    }
+}
