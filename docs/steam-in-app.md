@@ -32,15 +32,91 @@ See the `HYDRA_STEAM_ROOM` and `HYDRA_STEAM_DRY_RUN` rows in
 installer against a fake CDN; `cargo test -p hydra-launch steam_start --
 --include-ignored --test-threads=1` starts a fake Steam.
 
-What needs a real account on a real PC:
+## Testing with real Steam
 
-1. Sign in with the QR code and with a password and Steam Guard.
-2. Install a small free game (Spacewar, 480), and check the Steam client
-   lists it as installed with no update pending.
-3. Pause and resume it, and cancel one half way.
-4. Update and repair after deleting a file from the install.
-5. Remove files, and check the Steam client shows it as not installed.
-6. Play with Steam closed: Steam starts in the tray, the game opens.
+A pass on a real PC with a real Steam account, everything the fakes above
+can't cover. It takes about an hour on a fast connection.
+
+### Before you start
+
+- Build and run Hydra with `HYDRA_STEAM_ROOM=1`. To keep your everyday
+  Hydra data out of it, also set `HYDRA_USER_DATA` to an empty folder:
+  the Steam sign-in token and the logs then live there.
+- Use Spacewar (480, free, tiny) for most steps, and one free game of a
+  few GB (Team Fortress 2, 440) for the pause, speed and free-space steps.
+- Have the Steam mobile app at hand for the QR code and Steam Guard.
+- In Steam, Settings › Storage, add a second library on another drive (or
+  another folder) for the picker steps. Remove it at the end.
+- Keep `<userData>/logs/info.txt` and `error.txt` open: every step logs
+  `[steam]` or `[Downloads]` lines (`%APPDATA%\hydralauncher-native\logs`
+  on Windows without `HYDRA_USER_DATA`).
+- Start with the Steam client closed, unless a step says otherwise.
+
+For each step note pass or fail. On a fail, copy the `[steam]` and
+`[Downloads]` lines around it and a screenshot.
+
+### 1. Sign-in
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 1.1 | Settings › Integrations › Steam on this device › Sign in; scan the QR code with the Steam mobile app and approve. | The window closes, the account name shows. `info.txt` never has the token. |
+| 1.2 | Restart Hydra. | Still signed in, with no prompt. |
+| 1.3 | Sign out; sign in again with the account name, the password and the Steam Guard code. | Signed in. A wrong password and a wrong code each show their own message. |
+| 1.4 | On store.steampowered.com, Account › Manage Steam Guard › Deauthorize all other devices. Then install something in Hydra. | A toast says the sign-in expired and the sign-in window opens. Signing in again lets the install run. |
+
+### 2. Install
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 2.1 | With one Steam library, open Spacewar's page › Download › the Steam source. | No library menu; the download joins the queue and finishes. |
+| 2.2 | Open the Steam client. | Spacewar is installed, with no update or "validating" pending, and it is in the library you expect. |
+| 2.3 | Uninstall it in Steam. Add the second library, then install again from Hydra. | A menu lists both libraries with their free space. The game goes where you picked. |
+| 2.4 | The same in Big Picture: the game's Download. | One source per library, with its free space. |
+| 2.5 | Install a game you don't own (a paid game's page). | A toast saying the account doesn't own it; nothing is written. |
+
+### 3. Big downloads
+
+Team Fortress 2 for these.
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 3.1 | Start it; pause at about 30%, resume. | It goes on near 30%, not from 0. |
+| 3.2 | Quit Hydra mid-download, start it again, resume. | It checks the files already there, then goes on; the bytes fetched again are far fewer than the total. |
+| 3.3 | Settings › Downloads › Max download speed: 2 MB/s while it downloads. Then clear it. | The speed drops to about 2 MB/s within a few seconds, then goes back up. |
+| 3.4 | Install into a library whose drive has less free space than the game (a small USB stick or a nearly full partition as the second library). | A toast that there isn't enough free space, before any download. |
+| 3.5 | Cancel a first install half way, then Remove files. | The half-written folder goes; Steam doesn't list the game. |
+
+### 4. Updates and repair
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 4.1 | Close Steam. In the game's `steamapps/appmanifest_<id>.acf`, lower `buildid` by one. Open its page in Hydra. | Update and Play without updating replace Play (it may take a few seconds). |
+| 4.2 | Press Update. | "Updating…" while it runs; the log says the unchanged depots are up to date and only changed files download. Then Play, and `buildid` is Steam's again. |
+| 4.3 | Delete one file from the install folder. Options › Danger zone › Check files. | The file comes back; the Steam client still sees no update pending. |
+| 4.4 | The same from Big Picture: the game's settings › Danger Zone › Check files. | The same. |
+| 4.5 | Start an update in the Steam client itself, then press Check files in Hydra. | A toast: "Steam is updating this game right now. Try again once it's done." Steam's update is left alone. |
+
+### 5. Play
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 5.1 | Steam closed. Set Spacewar's executable if asked, then Play. | Steam starts in the tray without its window; Spacewar opens. |
+| 5.2 | Play again with Steam already running. | It opens at once. |
+| 5.3 | Hydra installed the game while the Steam client was open (install it again with Steam running). | Steam picks it up as installed without a restart, or after one. Note which. |
+
+### 6. Removal
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 6.1 | Options › Remove files on a game Hydra installed. | Its folder and appmanifest go; other games in `steamapps/common` stay; Steam shows it as not installed. |
+| 6.2 | Remove files while the game runs. | Refused: "Close the game first." |
+| 6.3 | Remove files on a game the Steam client installed. | The same as 6.1. |
+
+### 7. Switch off
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 7.1 | Restart with `HYDRA_STEAM_ROOM=0`. | Install opens Steam (`steam://install`) as before; no Steam on this device in Settings; Check files and Update are gone. |
 
 ## Removing the old path (later)
 

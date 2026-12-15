@@ -493,6 +493,25 @@ async fn finish<S: Sources>(
     let mut installed = Vec::with_capacity(plans.len());
     let (mut bytes_before, mut files_before) = (0, 0);
     for plan in &plans {
+        // already at this manifest (an update that didn't touch this
+        // depot): nothing to do. Without an old manifest to diff against,
+        // steamroom-client would stage and replace every file again (from
+        // the installed file's own chunks, but a full rewrite on disk). A
+        // repair still checks it.
+        if !request.verify && state.installed.get(&plan.depot) == Some(&plan.manifest_id) {
+            log::info!("[steam] depot {} of {app} is up to date", plan.depot);
+            bytes_before += manifest_size(&plan.manifest);
+            files_before += file_count(&plan.manifest);
+            progress.bytes_done.store(bytes_before, Ordering::Relaxed);
+            progress.files_done.store(files_before, Ordering::Relaxed);
+            installed.push(InstalledDepot {
+                depot: plan.depot,
+                manifest: plan.manifest_id,
+                size: manifest_size(&plan.manifest),
+                dlc_app_id: plan.dlc_app_id,
+            });
+            continue;
+        }
         let old = state
             .installed
             .get(&plan.depot)

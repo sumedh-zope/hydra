@@ -618,3 +618,42 @@ fn an_install_too_big_for_the_drive_stops_before_writing() {
     .0
     .unwrap();
 }
+
+#[test]
+fn an_update_skips_a_depot_already_at_its_manifest() {
+    let library = Library::new("unchanged");
+    let cdn = Arc::new(FakeCdn::default());
+    let manifest = cdn.manifest(BASE, &base_files());
+    run(
+        &library,
+        &cdn,
+        1,
+        vec![plan(BASE, 1001, manifest.clone(), None)],
+        false,
+        &Cancel::new(),
+    )
+    .0
+    .unwrap();
+    cdn.reset_counts();
+    let exe = library.game().join("portal2.exe");
+    let written = std::fs::metadata(&exe).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // a new build that left this depot's manifest as it was
+    let (result, progress) = run(
+        &library,
+        &cdn,
+        2,
+        vec![plan(BASE, 1001, manifest, None)],
+        false,
+        &Cancel::new(),
+    );
+    assert_eq!(result.unwrap().build_id, 2);
+    assert_eq!(cdn.fetches.load(Ordering::SeqCst), 0);
+    assert_eq!(progress.bytes_done, progress.bytes_total);
+    assert_eq!(library.read("portal2.exe"), content(1, 3 * CHUNK + 100));
+    // not even rewritten from its own chunks
+    assert_eq!(
+        std::fs::metadata(&exe).unwrap().modified().unwrap(),
+        written
+    );
+}
