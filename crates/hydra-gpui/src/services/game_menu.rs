@@ -917,7 +917,10 @@ fn remove_files(shop: &str, object_id: &str, delete_archive: bool, cx: &mut App)
                 Ok(()) => toast::success(tr("game_details.files_removed_success"), cx),
                 Err(error) => {
                     log::error!("Failed to remove files: {error}");
-                    toast::error(tr("game_details.failed_remove_files"), cx);
+                    toast::error(
+                        super::epic::removal_error_text(&error, "game_details.failed_remove_files"),
+                        cx,
+                    );
                 }
             }
             crate::services::downloads::touch(cx);

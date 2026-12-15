@@ -2585,6 +2585,15 @@ pub fn removal(
     removal_with(key, delete_archive, false)
 }
 
+/// What a failed [`removal`] tells the user: "Close the game first." when it
+/// was refused because the game runs, else the caller's own failure text.
+pub fn removal_error_text(error: &str, fallback_key: &str) -> gpui::SharedString {
+    match error {
+        "game-running" => crate::app::tr("settings.steam_room_error_game_running"),
+        _ => crate::app::tr(fallback_key),
+    }
+}
+
 /// [`removal`], and with `keep_epic_update_files` a cancelled Epic or Steam
 /// update leaves the installed game alone.
 pub fn removal_with(

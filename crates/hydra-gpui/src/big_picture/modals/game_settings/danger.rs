@@ -939,18 +939,21 @@ impl super::GameSettingsModal {
                                 if let Err(error) = &result {
                                     log::error!("Failed to remove game files: {error}");
                                 }
-                                if result.is_ok() {
-                                    toast::show_success(
+                                match &result {
+                                    Ok(()) => toast::show_success(
                                         "Game files removed",
                                         ToastOptions::default(),
                                         cx,
-                                    );
-                                } else {
-                                    toast::show_error(
-                                        tr("big_picture.remove_game_files_failed"),
+                                    ),
+                                    Err(error) => toast::show_error(
+                                        crate::services::epic::removal_error_text(
+                                            error,
+                                            "big_picture.remove_game_files_failed",
+                                        )
+                                        .to_string(),
                                         ToastOptions::default(),
                                         cx,
-                                    );
+                                    ),
                                 }
                                 crate::big_picture::library::reload(cx);
                                 update(access, cx, |m, _| m.danger.clear());

@@ -762,7 +762,13 @@ impl GamePage {
                             crate::services::deleting::end(&deleting_key, cx);
                             if let Err(error) = result {
                                 log::error!("Failed to remove files: {error}");
-                                toast::error(tr("game_details.remove_files_failed"), cx);
+                                toast::error(
+                                    crate::services::epic::removal_error_text(
+                                        &error,
+                                        "game_details.remove_files_failed",
+                                    ),
+                                    cx,
+                                );
                             }
                             let _ = weak.update(cx, |page, cx| {
                                 if let Some(o) = page.options.as_mut() {

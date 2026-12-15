@@ -2131,7 +2131,10 @@ fn confirm_delete(id: String, cx: &mut gpui::App) {
                         if let Err(error) = result {
                             log::error!("Failed to remove files: {error}");
                             crate::components::toast::error(
-                                tr("game_details.remove_files_failed"),
+                                crate::services::epic::removal_error_text(
+                                    &error,
+                                    "game_details.remove_files_failed",
+                                ),
                                 cx,
                             );
                         }
