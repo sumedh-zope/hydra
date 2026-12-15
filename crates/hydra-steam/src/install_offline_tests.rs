@@ -4,7 +4,7 @@
 //! whether the Steam client accepts the result (that needs a real Steam).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -77,6 +77,8 @@ struct FakeCdn {
     fail_first: AtomicUsize,
     /// On this fetch, cancel the install and never answer.
     cancel_at: Mutex<Option<(usize, Cancel)>>,
+    /// The free space the install sees; the real drive's when unset.
+    free_space: Mutex<Option<u64>>,
 }
 
 impl FakeCdn {
@@ -168,6 +170,11 @@ impl Sources for Arc<FakeCdn> {
             .unwrap()
             .get(&(plan.depot, manifest_id))
             .cloned()
+    }
+
+    fn free_space(&self, folder: &Path) -> Option<u64> {
+        let fake = *self.free_space.lock().unwrap();
+        fake.or_else(|| fs2::available_space(folder).ok())
     }
 }
 
@@ -564,4 +571,50 @@ fn steam_installs_are_checked_not_overwritten() {
     result.unwrap();
     assert!(cdn.fetched().is_empty(), "fetched {:?}", cdn.fetched());
     assert_eq!(progress.bytes_done, progress.bytes_total);
+}
+
+#[test]
+fn an_install_too_big_for_the_drive_stops_before_writing() {
+    let library = Library::new("full");
+    let cdn = Arc::new(FakeCdn::default());
+    let manifest = cdn.manifest(BASE, &base_files());
+    let total: u64 = manifest.files.iter().map(|f| f.size).sum();
+    *cdn.free_space.lock().unwrap() = Some(total - 1);
+    let (result, _) = run(
+        &library,
+        &cdn,
+        1,
+        vec![plan(BASE, 1001, manifest.clone(), None)],
+        false,
+        &Cancel::new(),
+    );
+    match result {
+        Err(Error::DiskFull { needed, free }) => assert_eq!((needed, free), (total, total - 1)),
+        other => panic!("expected DiskFull, got {other:?}"),
+    }
+    assert_eq!(cdn.fetches.load(Ordering::SeqCst), 0);
+
+    // files already on disk count: with them in place, the room is enough
+    *cdn.free_space.lock().unwrap() = None;
+    run(
+        &library,
+        &cdn,
+        1,
+        vec![plan(BASE, 1001, manifest.clone(), None)],
+        false,
+        &Cancel::new(),
+    )
+    .0
+    .unwrap();
+    *cdn.free_space.lock().unwrap() = Some(0);
+    run(
+        &library,
+        &cdn,
+        1,
+        vec![plan(BASE, 1001, manifest, None)],
+        true,
+        &Cancel::new(),
+    )
+    .0
+    .unwrap();
 }

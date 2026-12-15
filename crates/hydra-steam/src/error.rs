@@ -32,6 +32,9 @@ pub enum Error {
     SteamBusy { app: u32 },
     #[error("cancelled")]
     Cancelled,
+    /// The library's drive hasn't room for what the install still writes.
+    #[error("{needed} bytes needed, {free} free")]
+    DiskFull { needed: u64, free: u64 },
     /// No appmanifest for the app in that library.
     #[error("app {app} isn't installed there")]
     NotInstalled { app: u32 },
@@ -69,6 +72,7 @@ impl Error {
             Error::NoCdnServers => "steam-no-cdn-servers",
             Error::SteamBusy { .. } => "steam-busy",
             Error::Cancelled => "cancelled",
+            Error::DiskFull { .. } => "steam-disk-full",
             Error::NotInstalled { .. } => "steam-not-installed",
             Error::UnsafeInstallDir { .. } => "steam-unsafe-install-dir",
             Error::Denied => "steam-denied",

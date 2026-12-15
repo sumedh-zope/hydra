@@ -36,6 +36,7 @@ use crate::app_info::{AppDetails, Os, Target};
 use crate::appmanifest::{self, AppManifest, InstalledDepot};
 use crate::runtime::{Cancel, block_on};
 use crate::session::Session;
+use crate::throttle::Throttled;
 use crate::{Error, Result};
 
 /// What to install.
@@ -289,6 +290,31 @@ fn file_count(manifest: &DepotManifest) -> u64 {
         .count() as u64
 }
 
+/// The bytes the install still has to write: each file's size less what is
+/// already on disk under its name (a file being updated grows, a kept file
+/// costs nothing). A file in two depots is counted once, at its larger size.
+fn space_needed(install_dir: &Path, plans: &[Plan]) -> u64 {
+    let mut sizes: HashMap<&str, u64> = HashMap::new();
+    for plan in plans {
+        for file in &plan.manifest.files {
+            if DepotFileFlags::from_bits_retain(file.flags).is_directory() {
+                continue;
+            }
+            let size = sizes.entry(file.filename.as_str()).or_default();
+            *size = (*size).max(file.size);
+        }
+    }
+    sizes
+        .into_iter()
+        .map(|(name, size)| {
+            let on_disk = std::fs::metadata(install_dir.join(name.replace('\\', "/")))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            size.saturating_sub(on_disk)
+        })
+        .sum()
+}
+
 /// The install folder in the library.
 pub fn install_dir(library: &Path, details: &AppDetails) -> PathBuf {
     let folder = if details.install_dir.is_empty() {
@@ -408,6 +434,10 @@ trait Sources {
     fn fetcher(&self, depot: u32) -> Result<Arc<Self::Fetcher>>;
     /// The depot's manifest `manifest_id`, file names decrypted, if kept.
     fn old_manifest(&self, plan: &Plan, manifest_id: u64) -> Option<DepotManifest>;
+    /// The free bytes on the drive holding `folder`.
+    fn free_space(&self, folder: &Path) -> Option<u64> {
+        fs2::available_space(folder).ok()
+    }
 }
 
 struct CdnSources {
@@ -453,6 +483,12 @@ async fn finish<S: Sources>(
     );
     let install_dir = install_dir(&request.library, &details);
     std::fs::create_dir_all(&install_dir)?;
+    let needed = space_needed(&install_dir, &plans);
+    if let Some(free) = sources.free_space(&install_dir)
+        && needed > free
+    {
+        return Err(Error::DiskFull { needed, free });
+    }
     let mut state = InstallState::load(&request.state_dir);
     let mut installed = Vec::with_capacity(plans.len());
     let (mut bytes_before, mut files_before) = (0, 0);
@@ -463,7 +499,10 @@ async fn finish<S: Sources>(
             .filter(|old| **old != plan.manifest_id)
             .and_then(|old| sources.old_manifest(plan, *old));
         let known = state.installed.contains_key(&plan.depot);
-        let fetcher = sources.fetcher(plan.depot)?;
+        let fetcher = Arc::new(Throttled::new(
+            sources.fetcher(plan.depot)?,
+            &crate::throttle::LIMITER,
+        ));
         let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut job = DepotJob::builder()
             .depot_id(DepotId(plan.depot))

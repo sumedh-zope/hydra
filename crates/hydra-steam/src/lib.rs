@@ -36,6 +36,7 @@ pub mod qr;
 pub mod runtime;
 pub mod session;
 pub mod stored;
+pub mod throttle;
 pub mod uninstall;
 
 pub use error::Error;

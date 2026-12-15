@@ -184,6 +184,10 @@ fn dry_run() -> bool {
 struct Transfers;
 
 impl ExternalTransfers for Transfers {
+    fn set_speed_limit(&self, bytes_per_second: Option<u64>) {
+        hydra_steam::throttle::set_speed_limit(bytes_per_second);
+    }
+
     fn start(
         &self,
         download: &Download,

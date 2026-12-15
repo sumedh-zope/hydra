@@ -14,6 +14,10 @@ publish.workspace = true
 steamroom = { git = "https://github.com/landaire/steamroom", rev = "21ba4f8b2117bd72f85b0f3ecde8825a8ca8f128" }
 steamroom-client = { git = "https://github.com/landaire/steamroom", rev = "21ba4f8b2117bd72f85b0f3ecde8825a8ca8f128" }
 tokio.workspace = true
+# the free space on the library's drive, checked before downloading
+fs2 = "0.4"
+# the chunks steamroom-client fetches
+bytes = "1"
 tokio-util = "0.7"
 thiserror = "2"
 base64.workspace = true
@@ -27,5 +31,5 @@ prost = "0.14"
 qrcode = { version = "0.14", default-features = false }
 
 [dev-dependencies]
-# the offline install tests serve chunks from a fake CDN
-bytes = "1"
+# paused time for the speed-limit tests
+tokio = { workspace = true, features = ["test-util"] }

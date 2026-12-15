@@ -17,6 +17,7 @@ struct Fake {
     removals: Arc<AtomicUsize>,
     complete: AtomicBool,
     running: Mutex<Option<String>>,
+    speed_limit: Mutex<Option<Option<u64>>>,
 }
 
 impl ExternalTransfers for Fake {
@@ -50,6 +51,10 @@ impl ExternalTransfers for Fake {
             is_downloading_metadata: false,
             is_checking_files: false,
         })
+    }
+
+    fn set_speed_limit(&self, bytes_per_second: Option<u64>) {
+        *self.speed_limit.lock().unwrap() = Some(bytes_per_second);
     }
 
     fn removal(&self, download: &Download, keep_update_files: bool) -> Option<Removal> {
@@ -217,6 +222,29 @@ fn a_steam_install_is_removed_by_the_steam_downloader() {
         crate::removal::delete_game_folder(&db, "steam:440", false).unwrap_err(),
         "integration-unavailable"
     );
+    drop(manager);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_speed_limit_reaches_every_downloader() {
+    let dir = std::env::temp_dir().join(format!("hydra-steam-queue-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Arc::new(hydra_db::Db::open(dir.join("db")).unwrap());
+    let manager = Manager::new(db, None, &dir, Box::new(|_| {}));
+    manager.set_speed_limit(Some(5_000_000));
+    let epic = Arc::new(Fake::default());
+    let steam = Arc::new(Fake::default());
+    manager.set_epic_transfers(epic.clone());
+    manager.set_steam_transfers(steam.clone());
+    // installed after the limit was set: they get it at once
+    assert_eq!(*steam.speed_limit.lock().unwrap(), Some(Some(5_000_000)));
+    assert_eq!(*epic.speed_limit.lock().unwrap(), Some(Some(5_000_000)));
+
+    manager.set_speed_limit(None);
+    assert_eq!(*steam.speed_limit.lock().unwrap(), Some(None));
+    assert_eq!(*epic.speed_limit.lock().unwrap(), Some(None));
     drop(manager);
     let _ = std::fs::remove_dir_all(&dir);
 }

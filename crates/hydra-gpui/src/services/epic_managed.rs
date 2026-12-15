@@ -326,6 +326,9 @@ impl ExternalTransfers for Transfers {
             .map_err(|e| e.0)
     }
 
+    /// Legendary has no download speed limit: Epic installs run unthrottled.
+    fn set_speed_limit(&self, _bytes_per_second: Option<u64>) {}
+
     fn progress(&self, download: &Download) -> Option<ExternalProgress> {
         let progress = managed()?.downloads.progress(download)?;
         Some(ExternalProgress {

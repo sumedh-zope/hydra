@@ -321,6 +321,7 @@ impl Manager {
             }
         }
         self.apply_torrent_speed_limit(bytes_per_second);
+        self.apply_external_speed_limit(bytes_per_second);
     }
 
     // ---- starting a download

@@ -50,6 +50,10 @@ pub trait ExternalTransfers: Send + Sync {
     /// process tree, the Steam install's worker). Ignores an id it doesn't
     /// run.
     fn stop(&self, id: &str);
+    /// The queue's speed limit in bytes per second (None: unlimited), set
+    /// when the downloader is installed and whenever the setting changes;
+    /// a running transfer follows it.
+    fn set_speed_limit(&self, bytes_per_second: Option<u64>);
 }
 
 /// The record's own object ("epic" or "steam"), which carries the error.
@@ -80,6 +84,7 @@ fn unavailable(download: &Download) -> &'static str {
 impl Manager {
     /// Install the app's Epic downloader (once, at startup).
     pub fn set_epic_transfers(&self, transfers: Arc<dyn ExternalTransfers>) {
+        transfers.set_speed_limit(self.core().speed_limit);
         *self.epic.lock().unwrap_or_else(|e| e.into_inner()) = Some(transfers);
     }
 
@@ -89,11 +94,22 @@ impl Manager {
 
     /// Install the app's Steam downloader (once, at startup).
     pub fn set_steam_transfers(&self, transfers: Arc<dyn ExternalTransfers>) {
+        transfers.set_speed_limit(self.core().speed_limit);
         *self.steam.lock().unwrap_or_else(|e| e.into_inner()) = Some(transfers);
     }
 
     fn steam_transfers(&self) -> Option<Arc<dyn ExternalTransfers>> {
         self.steam.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Passes the speed limit on to every installed downloader.
+    pub(crate) fn apply_external_speed_limit(&self, limit: Option<u64>) {
+        for transfers in [self.epic_transfers(), self.steam_transfers()]
+            .into_iter()
+            .flatten()
+        {
+            transfers.set_speed_limit(limit);
+        }
     }
 
     /// The downloader that runs this record.
