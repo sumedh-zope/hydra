@@ -720,6 +720,14 @@ impl GamePage {
             .map(|entry| entry.members[entry.operational].clone())
             .and_then(|member| Some((self.epic_hero(&member, cx)?, member)))
             .map(|(state, member)| self.render_epic_hero(state, &member, border, cx));
+        // a Steam update: Update and Play without updating take Play's place
+        let steam_buttons = self
+            .entry
+            .as_ref()
+            .filter(|_| self.loaded)
+            .map(|entry| entry.members[entry.operational].clone())
+            .and_then(|member| Some((self.steam_hero(&member, cx)?, member)))
+            .map(|(state, member)| self.render_steam_hero(state, &member, border, cx));
         // the download member's finished step (the group's download game,
         // else the operational one), shown instead of Download
         let finished_button = self
@@ -807,6 +815,8 @@ impl GamePage {
                     .into_any_element()
                 } else if let Some(epic) = epic_buttons {
                     epic
+                } else if let Some(steam) = steam_buttons.filter(|_| playable) {
+                    steam
                 } else if playable {
                     // Play launches the member; it waits while a PS4 PKG is
                     // extracted or applied (the game files are being written)

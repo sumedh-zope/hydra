@@ -757,6 +757,24 @@ pub fn verify(app_id: &str, cx: &mut gpui::App) {
     }
 }
 
+/// UI thread: the hero's "Update": the installed game moves to Steam's
+/// latest build through the queue (only what changed downloads).
+pub fn update(app_id: &str, cx: &mut gpui::App) {
+    match queue(app_id, false, None) {
+        Ok(()) => crate::components::toast::success(
+            crate::app::tr("settings.steam_room_update_started"),
+            cx,
+        ),
+        Err(code) => {
+            log::warn!("[steam] update of {app_id} unavailable: {code}");
+            crate::components::toast::error(
+                crate::app::tr(&format!("settings.{}", steam_room::error_key(code))),
+                cx,
+            );
+        }
+    }
+}
+
 /// Queues the "Update and repair" of `app_id`. Err(code), for the caller's
 /// own toast (Big Picture shows its own).
 pub fn queue_verify(app_id: &str) -> Result<(), &'static str> {
@@ -809,7 +827,9 @@ pub fn dev_hook(cx: &mut gpui::App) {
             "isDeleted": false,
             "playTimeInMilliseconds": 0,
             "lastTimePlayed": null,
-            "executablePath": null,
+            // HYDRA_DEV_STEAM_EXECUTABLE: a playable game, for the hero's
+            // Play-side buttons
+            "executablePath": std::env::var("HYDRA_DEV_STEAM_EXECUTABLE").ok(),
             "iconUrl": null,
             "libraryHeroImageUrl": null,
             "logoImageUrl": null,

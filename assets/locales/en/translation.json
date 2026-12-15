@@ -1786,6 +1786,8 @@
     "steam_room_error_disk": "Couldn't write to the Steam library. Check the free space and permissions.",
     "steam_room_error_sign_in_required": "Sign in to Steam in Settings, Integrations first.",
     "steam_room_uninstalled": "Uninstalled from Steam",
+    "steam_room_update_started": "Updating the game in the background. Follow it on the Downloads page",
+    "steam_room_update_available": "Build {{build}} is available",
     "steam_room_verify_label": "Update and repair",
     "steam_room_verify_description": "Checks every file against Steam's latest build, then downloads what's missing, changed or out of date.",
     "steam_room_verify": "Check files",

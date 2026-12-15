@@ -16,8 +16,9 @@ before (`steam://install`, `steam://uninstall`, the OpenID sign-in).
 | --- | --- |
 | Settings › Integrations › Steam on this device | Sign in with a QR code from the Steam mobile app, or the account name and password with Steam Guard. Hydra keeps the refresh token, sealed with the OS key store, never the password. |
 | Library sync | Reads go through the signed-in session first (when it's the linked account), the browser session after a failure. |
-| Install on Steam | The install joins the download queue (`Downloader::Steam`, 17): files go straight into the first Steam library, then an `appmanifest_<id>.acf` makes the Steam client see the install as its own. |
-| Game options › Danger zone › Update and repair | Every file is checked against Steam's latest build, and what's missing, changed or out of date downloads. |
+| Install on Steam | The install joins the download queue (`Downloader::Steam`, 17): with more than one Steam library a menu (desktop) or one source per library (Big Picture) asks where, with each drive's free space; the files go straight there, then an `appmanifest_<id>.acf` makes the Steam client see the install as its own. It stops before downloading when the drive can't hold what's left to write, and follows the download speed limit live. A failure shows a toast with the reason; an expired sign-in opens the sign-in window. |
+| Game options › Danger zone › Update and repair (also Big Picture's game settings › Danger Zone) | Every file is checked against Steam's latest build, and what's missing, changed or out of date downloads. |
+| Game hero › Update | When Steam has a newer build than the appmanifest records (checked with a short session, at most every 30 minutes per game), Update and Play without updating take Play's place; Updating… while the update runs. |
 | Game options › Remove files | The folder the game's own appmanifest names (a plain folder name inside `steamapps/common` only), then the manifest. |
 | Play (a game in its Steam install) | Steam starts with `-silent` first when it isn't running, and the launch waits until it's up (a minute at most), so only the game appears. |
 

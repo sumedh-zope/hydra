@@ -38,6 +38,7 @@ pub mod session;
 pub mod stored;
 pub mod throttle;
 pub mod uninstall;
+pub mod update;
 
 pub use error::Error;
 pub use runtime::Cancel;
