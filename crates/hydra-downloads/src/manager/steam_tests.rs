@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{EpicProgress, EpicTransfers, Event, Manager};
+use super::{Event, ExternalProgress, ExternalTransfers, Manager};
 use crate::layout::{self, Download};
 
 #[derive(Default)]
@@ -18,7 +18,7 @@ struct Fake {
     running: Mutex<Option<String>>,
 }
 
-impl EpicTransfers for Fake {
+impl ExternalTransfers for Fake {
     fn start(
         &self,
         download: &Download,
@@ -30,7 +30,7 @@ impl EpicTransfers for Fake {
         Ok(())
     }
 
-    fn progress(&self, download: &Download) -> Option<EpicProgress> {
+    fn progress(&self, download: &Download) -> Option<ExternalProgress> {
         if self.running.lock().unwrap().as_deref() != Some(layout::id(download).as_str()) {
             return None;
         }
@@ -41,7 +41,7 @@ impl EpicTransfers for Fake {
             json!(if complete { "complete" } else { "active" }),
         );
         current.insert("progress".into(), json!(if complete { 1.0 } else { 0.5 }));
-        Some(EpicProgress {
+        Some(ExternalProgress {
             download: current,
             progress: if complete { 1.0 } else { 0.5 },
             download_speed: 10.0,
@@ -122,7 +122,7 @@ fn a_steam_record_runs_on_the_steam_downloader() {
 
     let download = record();
     layout::put(&db, &download);
-    manager.accept_prepared_steam(download);
+    manager.accept_prepared_external(download);
     wait_for("the Steam start", || {
         steam.starts.load(Ordering::SeqCst) == 1
     });
@@ -156,7 +156,7 @@ fn a_steam_record_without_the_downloader_fails_with_its_own_code() {
     manager.set_epic_transfers(Arc::new(Fake::default()));
     let download = record();
     layout::put(&db, &download);
-    manager.accept_prepared_steam(download);
+    manager.accept_prepared_external(download);
     wait_for("the error", || {
         layout::get(&db, "steam:440").is_some_and(|d| {
             d.get("steam")

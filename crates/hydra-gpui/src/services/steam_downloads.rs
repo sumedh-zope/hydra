@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hydra_downloads::layout::Download;
-use hydra_downloads::manager::{EpicProgress, EpicTransfers};
+use hydra_downloads::manager::{ExternalProgress, ExternalTransfers};
 use hydra_steam::Cancel;
 use hydra_steam::install::{self, Outcome, Progress, Snapshot, Stage};
 use serde_json::{Value, json};
@@ -196,7 +196,7 @@ fn dry_run() -> bool {
 
 struct Transfers;
 
-impl EpicTransfers for Transfers {
+impl ExternalTransfers for Transfers {
     fn start(
         &self,
         download: &Download,
@@ -284,7 +284,7 @@ impl EpicTransfers for Transfers {
         Ok(())
     }
 
-    fn progress(&self, download: &Download) -> Option<EpicProgress> {
+    fn progress(&self, download: &Download) -> Option<ExternalProgress> {
         let id = hydra_downloads::layout::id(download);
         let mut guard = running();
         let running = guard.as_mut().filter(|r| r.id == id)?;
@@ -333,7 +333,7 @@ fn record_progress(
     snapshot: &Snapshot,
     outcome: Option<&Outcome>,
     speed: f64,
-) -> EpicProgress {
+) -> ExternalProgress {
     let mut current = download.clone();
     let complete = outcome.is_some();
     let total = outcome.map(|o| o.size).unwrap_or(snapshot.bytes_total);
@@ -363,7 +363,7 @@ fn record_progress(
     } else {
         -1.0
     };
-    EpicProgress {
+    ExternalProgress {
         download: current,
         progress,
         download_speed: if complete { 0.0 } else { speed },
@@ -375,7 +375,7 @@ fn record_progress(
 }
 
 /// The Steam downloader the download queue installs at startup.
-pub fn transfers() -> Arc<dyn EpicTransfers> {
+pub fn transfers() -> Arc<dyn ExternalTransfers> {
     Arc::new(Transfers)
 }
 
@@ -454,7 +454,7 @@ fn queue(app_id: &str, verify: bool) -> Result<(), &'static str> {
         .ok_or("steam-not-installed")?;
     let record = new_record(app_id, &library, verify);
     hydra_downloads::layout::put(&crate::app::db(), &record);
-    manager.accept_prepared_steam(record);
+    manager.accept_prepared_external(record);
     Ok(())
 }
 

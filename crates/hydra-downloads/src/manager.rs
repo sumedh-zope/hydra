@@ -10,7 +10,7 @@
 
 mod batches;
 mod disk;
-mod epic;
+mod external;
 mod network;
 mod orchestrate;
 mod resolve;
@@ -21,7 +21,7 @@ mod torrent;
 pub use disk::{
     DiskSpace, DiskUsage, MINIMUM_FREE_DISK_SPACE_BYTES, disk_usage, download_disk_space,
 };
-pub use epic::{EpicProgress, EpicTransfers};
+pub use external::{ExternalProgress, ExternalTransfers};
 pub use orchestrate::PlacementTarget;
 pub use resolve::TorrentFiles;
 pub use torrent::status::SEEDING as TORRENT_SEEDING;
@@ -177,8 +177,8 @@ struct Core {
     batch: Option<batches::Batch>,
     /// Cancels the link resolution of the start.
     preparation: Option<CancellationToken>,
-    /// The slot belongs to the Epic transfer.
-    epic: bool,
+    /// The slot belongs to an external transfer (Epic or Steam).
+    external: bool,
     /// The slot belongs to a torrent.
     torrent: bool,
     advance_pending: bool,
@@ -200,9 +200,9 @@ pub struct Manager {
     prepared_real_debrid: Mutex<HashMap<String, resolve::PreparedRd>>,
     preparations: Mutex<orchestrate::Preparations>,
     /// The Epic downloader the app installs.
-    epic: Mutex<Option<Arc<dyn EpicTransfers>>>,
+    epic: Mutex<Option<Arc<dyn ExternalTransfers>>>,
     /// The Steam downloader the app installs (hydra-steam).
-    steam: Mutex<Option<Arc<dyn EpicTransfers>>>,
+    steam: Mutex<Option<Arc<dyn ExternalTransfers>>>,
     /// The libtorrent engine the app installs.
     torrent: Mutex<Option<Arc<dyn TorrentBridge>>>,
     /// The engine was started (with the network interface and speed limit
@@ -248,7 +248,7 @@ fn is_http(downloader: Downloader) -> bool {
     )
 }
 
-/// Epic and Steam: the app's own transfers ([`EpicTransfers`]) run them.
+/// Epic and Steam: the app's own transfers ([`ExternalTransfers`]) run them.
 fn is_external(download: &Download) -> bool {
     matches!(
         downloader_of(download),
@@ -636,7 +636,8 @@ impl Manager {
                 return Ok(None);
             }
             log::error!("[Downloads] Could not start {id}: {error}");
-            // An Epic start wrote its error code into the record (epic.error).
+            // An Epic or Steam start wrote its error code into the record
+            // (epic.error / steam.error).
             let active = match layout::get(&self.db, &id) {
                 Some(saved) if is_external(&saved) => saved,
                 _ => active,
@@ -665,7 +666,7 @@ impl Manager {
         let downloader =
             downloader_of(download).ok_or_else(|| DlError::msg("Unknown downloader"))?;
         if matches!(downloader, Downloader::Epic | Downloader::Steam) {
-            return self.start_epic_download(download, &id);
+            return self.start_external_download(download, &id);
         }
         if downloader == Downloader::Torrent {
             return self.start_torrent_download(download, &id);
@@ -687,7 +688,7 @@ impl Manager {
             core.preparing = true;
             core.http = None;
             core.batch = None;
-            core.epic = false;
+            core.external = false;
             core.torrent = false;
             core.generation
         };
@@ -737,7 +738,7 @@ impl Manager {
             core.preparing = false;
             core.http = None;
             core.batch = None;
-            core.epic = false;
+            core.external = false;
             core.torrent = false;
         }
         self.emit(Event::Progress(None));
@@ -769,7 +770,7 @@ impl Manager {
 
     /// Stops the transfer, keeps its progress.
     fn pause_runtime(&self, id: &str) {
-        let (http, generation, epic, torrent) = {
+        let (http, generation, external, torrent) = {
             let mut core = self.core();
             if core.downloading_id.as_deref() != Some(id) {
                 return;
@@ -781,13 +782,13 @@ impl Manager {
             (
                 core.http.clone(),
                 core.generation,
-                std::mem::take(&mut core.epic),
+                std::mem::take(&mut core.external),
                 std::mem::take(&mut core.torrent),
             )
         };
-        if epic {
+        if external {
             // Legendary resumes from its own chunk state; the record keeps the progress.
-            self.stop_epic(id);
+            self.stop_external(id);
         }
         if torrent {
             // libtorrent keeps the pieces; the record keeps the progress.
@@ -832,9 +833,9 @@ impl Manager {
                 preparation.cancel();
             }
             core.batch = None;
-            if std::mem::take(&mut core.epic) {
+            if std::mem::take(&mut core.external) {
                 drop(core);
-                self.stop_epic(id);
+                self.stop_external(id);
                 core = self.core();
             }
             if std::mem::take(&mut core.torrent) {
@@ -907,9 +908,9 @@ impl Manager {
             if let Some(preparation) = core.preparation.take() {
                 preparation.cancel();
             }
-            if core.epic {
+            if core.external {
                 drop(core);
-                self.stop_epic(id);
+                self.stop_external(id);
             }
         }
     }
@@ -1202,13 +1203,13 @@ impl Manager {
     // ---- watching the downloads (every 2 seconds)
 
     pub fn watch(self: &Arc<Self>) {
-        let (id, http, preparing, epic, torrent, generation) = {
+        let (id, http, preparing, external, torrent, generation) = {
             let core = self.core();
             (
                 core.downloading_id.clone(),
                 core.http.clone(),
                 core.preparing,
-                core.epic,
+                core.external,
                 core.torrent,
                 core.generation,
             )
@@ -1226,8 +1227,8 @@ impl Manager {
             return;
         };
         let game: Option<Value> = self.db.get_in(keys::GAMES, &id);
-        if epic {
-            self.watch_epic(&id, download, game, preparing, generation);
+        if external {
+            self.watch_external(&id, download, game, preparing, generation);
             return;
         }
         if torrent {

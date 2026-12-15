@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use hydra_db::keys;
 use hydra_downloads::layout::{self, Download};
-use hydra_downloads::manager::{EpicProgress, EpicTransfers};
+use hydra_downloads::manager::{ExternalProgress, ExternalTransfers};
 use hydra_epic::cloud_saves::{CloudSaveState, CloudSaves, SaveHost};
 use hydra_epic::download::{DownloadHost, DownloadService};
 use hydra_epic::error::Result;
@@ -220,7 +220,7 @@ impl DownloadHost for AppDownloads {
     fn start_prepared(&self, download: Download) -> Result<()> {
         let manager =
             super::downloads::manager().ok_or_else(|| EpicError::new("legendary-unavailable"))?;
-        manager.accept_prepared_epic(download);
+        manager.accept_prepared_external(download);
         Ok(())
     }
 
@@ -300,7 +300,7 @@ const READY_WAIT: Duration = Duration::from_secs(10);
 /// The Epic download service as the download queue sees it.
 struct Transfers;
 
-impl EpicTransfers for Transfers {
+impl ExternalTransfers for Transfers {
     fn start(
         &self,
         download: &Download,
@@ -326,9 +326,9 @@ impl EpicTransfers for Transfers {
             .map_err(|e| e.0)
     }
 
-    fn progress(&self, download: &Download) -> Option<EpicProgress> {
+    fn progress(&self, download: &Download) -> Option<ExternalProgress> {
         let progress = managed()?.downloads.progress(download)?;
-        Some(EpicProgress {
+        Some(ExternalProgress {
             download: progress.download,
             progress: progress.progress,
             download_speed: progress.download_speed,
@@ -346,7 +346,7 @@ impl EpicTransfers for Transfers {
 }
 
 /// The Epic downloader the download queue installs at startup.
-pub fn transfers() -> Arc<dyn EpicTransfers> {
+pub fn transfers() -> Arc<dyn ExternalTransfers> {
     Arc::new(Transfers)
 }
 

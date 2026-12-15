@@ -348,7 +348,7 @@ impl Manager {
             core.torrent = true;
             core.http = None;
             core.batch = None;
-            core.epic = false;
+            core.external = false;
             (core.generation, previous)
         };
         let result = self.torrent_call("action", payload, timeout);
