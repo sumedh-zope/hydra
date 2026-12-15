@@ -55,6 +55,8 @@ pub struct Request {
     pub language: String,
     /// DLC app ids the account owns; their depots install too.
     pub owned_dlc: HashSet<u32>,
+    /// Also find the DLC the account owns ([`crate::dlc`]) and install them.
+    pub find_owned_dlc: bool,
     /// Check every existing file against the manifest (repair).
     pub verify: bool,
 }
@@ -355,7 +357,19 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
         language: request.language.clone(),
         branch: request.branch.clone(),
     };
-    let selected = details.select(&target, &request.owned_dlc);
+    let mut owned_dlc = request.owned_dlc.clone();
+    let mut known_keys = HashMap::new();
+    if request.find_owned_dlc {
+        let probe = crate::dlc::SessionProbe {
+            session: &session,
+            app,
+            language: &request.language,
+        };
+        let found = crate::dlc::find_owned(&probe, &details.dlc_depots(&target), true).await?;
+        owned_dlc.extend(found.apps);
+        known_keys = found.keys;
+    }
+    let selected = details.select(&target, &owned_dlc);
     if selected.is_empty() {
         return Err(Error::NoDepots {
             app,
@@ -374,7 +388,10 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
     let mut plans = Vec::with_capacity(selected.len());
     let mut auth_tokens = HashMap::new();
     for choice in &selected {
-        let key = session.depot_key(app, choice.depot).await?;
+        let key = match known_keys.remove(&choice.depot) {
+            Some(key) => key,
+            None => session.depot_key(app, choice.depot).await?,
+        };
         let auth = session.cdn_auth_token(app, choice.depot, &first_host).await;
         let manifest = match read_cached_manifest(&request.state_dir, choice.depot, choice.manifest)
         {
@@ -712,6 +729,7 @@ mod tests {
             branch: "public".into(),
             language: "english".into(),
             owned_dlc: HashSet::new(),
+            find_owned_dlc: false,
             verify: false,
         };
         let result = install(&request, &Arc::new(Progress::default()), &Cancel::new());

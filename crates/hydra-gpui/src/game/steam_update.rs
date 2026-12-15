@@ -1,13 +1,16 @@
 //! The hero's Steam update buttons: "Update" and "Play without updating",
 //! for a Steam game installed in a Steam library when Steam has a newer
-//! build than its appmanifest records.
+//! build than its appmanifest records, or the account owns DLC the install
+//! lacks.
 //!
 //! The check opens a short Steam session on a worker (with Hydra's own
 //! Steam sign-in) and is kept for [`CHECK_EVERY`] per app, so moving
 //! between pages doesn't sign in again. The update itself goes through the
-//! download queue (`steam_downloads::update`). `HYDRA_DEV_STEAM_UPDATE=<build>`
-//! pretends that build is available for any installed Steam game, to look
-//! at the buttons without Steam.
+//! download queue (`steam_downloads::update`), which also installs owned
+//! DLC the game lacks. `HYDRA_DEV_STEAM_UPDATE=<build>` and
+//! `HYDRA_DEV_STEAM_NEW_DLC=<count>` pretend Steam has that build or that
+//! many new DLC for any installed Steam game, to look at the buttons
+//! without Steam.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -29,8 +32,47 @@ const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 #[derive(Clone, Copy)]
 struct Check {
     at: Instant,
-    /// The build to update to, if any.
-    update: Option<u64>,
+    /// Steam's current build.
+    latest: Option<u64>,
+    /// Owned DLC the install lacks.
+    new_dlc: usize,
+}
+
+/// What Update brings: a newer build, owned DLC not installed yet, or both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub build: Option<u64>,
+    pub new_dlc: usize,
+}
+
+impl Offer {
+    fn of(installed: Option<u64>, latest: Option<u64>, new_dlc: usize) -> Option<Offer> {
+        let build = hydra_steam::update::available(installed, latest);
+        (build.is_some() || new_dlc > 0).then_some(Offer { build, new_dlc })
+    }
+
+    /// The Update button's tooltip.
+    fn describe(&self) -> String {
+        let build = self.build.map(|build| {
+            crate::app::tr_with(
+                "settings.steam_room_update_available",
+                &[("build", build.to_string().into())],
+            )
+            .to_string()
+        });
+        let dlc = (self.new_dlc > 0).then(|| {
+            crate::app::tr_with(
+                "settings.steam_room_update_new_dlc",
+                &[("count", self.new_dlc.to_string().into())],
+            )
+            .to_string()
+        });
+        [build, dlc]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
 }
 
 thread_local! {
@@ -38,12 +80,13 @@ thread_local! {
     static CHECKS: RefCell<HashMap<u32, Option<Check>>> = RefCell::new(HashMap::new());
 }
 
-fn dev_build() -> Option<u64> {
-    std::env::var("HYDRA_DEV_STEAM_UPDATE")
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+/// `HYDRA_DEV_STEAM_UPDATE=<build>` and `HYDRA_DEV_STEAM_NEW_DLC=<count>`.
+fn dev_offer(installed: Option<u64>) -> Option<Option<Offer>> {
+    let number = |name: &str| std::env::var(name).ok()?.trim().parse::<u64>().ok();
+    let build = number("HYDRA_DEV_STEAM_UPDATE");
+    let dlc = number("HYDRA_DEV_STEAM_NEW_DLC");
+    (build.is_some() || dlc.is_some())
+        .then(|| Offer::of(installed.or(Some(0)), build, dlc.unwrap_or(0) as usize))
 }
 
 /// Forgets the app's check (its update was queued, or finished).
@@ -55,8 +98,9 @@ pub fn forget(app_id: u32) {
 pub enum SteamHero {
     /// Its update downloads or waits in the queue: a disabled "Updating…".
     Updating,
-    /// "Update" (titled with the build) and "Play without updating".
-    Available(u64),
+    /// "Update" (its tooltip says what it brings) and "Play without
+    /// updating".
+    Available(Offer),
 }
 
 /// Whether the record is an update of an installed game that is still
@@ -92,8 +136,8 @@ impl GamePage {
         self.steam_update(member, cx).map(SteamHero::Available)
     }
 
-    /// The build Steam has, when it differs from the installed one.
-    fn steam_update(&mut self, member: &LibraryGame, cx: &mut Context<Self>) -> Option<u64> {
+    /// What an update would bring, when anything.
+    fn steam_update(&mut self, member: &LibraryGame, cx: &mut Context<Self>) -> Option<Offer> {
         let app_id: u32 = member.object_id().parse().ok()?;
         if !steam_downloads::available() || hydra_core::library::is_downloading(member) {
             return None;
@@ -114,16 +158,15 @@ impl GamePage {
             return None;
         }
         let installed = hydra_steam::update::installed_build(&library, app_id);
-        if let Some(build) = dev_build() {
-            return hydra_steam::update::available(installed.or(Some(0)), Some(build));
+        if let Some(offer) = dev_offer(installed) {
+            return offer;
         }
         let known = CHECKS.with(|c| c.borrow().get(&app_id).copied());
         match known {
             Some(Some(check)) if check.at.elapsed() < CHECK_EVERY => {
-                // the appmanifest moved on (an update finished elsewhere)
-                check
-                    .update
-                    .and_then(|latest| hydra_steam::update::available(installed, Some(latest)))
+                // against the appmanifest now (an update may have finished
+                // elsewhere since)
+                Offer::of(installed, check.latest, check.new_dlc)
             }
             Some(None) => None,
             _ => {
@@ -138,27 +181,31 @@ impl GamePage {
             return;
         };
         CHECKS.with(|c| c.borrow_mut().insert(app_id, None));
+        let Some(library) = steam_downloads::library_of(app_id) else {
+            return;
+        };
         let weak = cx.entity().downgrade();
         ui_thread::spawn(
             "steam-update-check",
-            move || hydra_steam::update::latest_build(&account, app_id, "public"),
+            move || hydra_steam::update::check(&account, &library, app_id, "public"),
             move |result, cx| {
-                let update = match result {
-                    Ok(latest) => hydra_steam::update::available(installed, latest),
+                let (latest, new_dlc) = match result {
+                    Ok(latest) => (latest.build, latest.new_dlc.len()),
                     Err(error) => {
                         log::warn!("[steam] update check of {app_id}: {}", error.code());
-                        None
+                        (None, 0)
                     }
                 };
-                if let Some(build) = update {
-                    log::info!("[steam] {app_id}: build {build} is available");
+                if let Some(offer) = Offer::of(installed, latest, new_dlc) {
+                    log::info!("[steam] {app_id}: update available {offer:?}");
                 }
                 CHECKS.with(|c| {
                     c.borrow_mut().insert(
                         app_id,
                         Some(Check {
                             at: Instant::now(),
-                            update,
+                            latest,
+                            new_dlc,
                         }),
                     )
                 });
@@ -174,7 +221,7 @@ impl GamePage {
         border: gpui::Rgba,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let build = match state {
+        let offer = match state {
             SteamHero::Updating => {
                 return outline_button(
                     "hero-steam-updating",
@@ -186,7 +233,7 @@ impl GamePage {
                 .cursor(gpui::CursorStyle::OperationNotAllowed)
                 .into_any_element();
             }
-            SteamHero::Available(build) => build,
+            SteamHero::Available(offer) => offer,
         };
         let app_id = member.object_id().to_string();
         let update = outline_button(
@@ -195,20 +242,15 @@ impl GamePage {
             Some(tr("game_details.epic_update")),
             border,
         );
-        let update = crate::components::title_tip::title(
-            update,
-            crate::app::tr_with(
-                "settings.steam_room_update_available",
-                &[("build", build.to_string().into())],
-            ),
-        )
-        .on_click(cx.listener(move |_: &mut GamePage, _, _, cx| {
-            if let Ok(app) = app_id.parse() {
-                forget(app);
-            }
-            steam_downloads::update(&app_id, cx);
-            cx.notify();
-        }));
+        let update = crate::components::title_tip::title(update, offer.describe()).on_click(
+            cx.listener(move |_: &mut GamePage, _, _, cx| {
+                if let Ok(app) = app_id.parse() {
+                    forget(app);
+                }
+                steam_downloads::update(&app_id, cx);
+                cx.notify();
+            }),
+        );
         let member = member.clone();
         let play = outline_button(
             "hero-steam-play-anyway",
@@ -226,5 +268,29 @@ impl GamePage {
             .child(update)
             .child(play)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_offer_needs_a_newer_build_or_new_dlc() {
+        assert_eq!(Offer::of(Some(10), Some(10), 0), None);
+        assert_eq!(
+            Offer::of(Some(10), Some(11), 0),
+            Some(Offer {
+                build: Some(11),
+                new_dlc: 0
+            })
+        );
+        assert_eq!(
+            Offer::of(Some(10), Some(10), 2),
+            Some(Offer {
+                build: None,
+                new_dlc: 2
+            })
+        );
     }
 }

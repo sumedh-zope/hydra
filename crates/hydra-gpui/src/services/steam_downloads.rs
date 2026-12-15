@@ -148,6 +148,7 @@ fn request(download: &Download) -> Result<install::Request, String> {
         branch: text("branch", "public"),
         language: text("language", "english"),
         owned_dlc: Default::default(),
+        find_owned_dlc: true,
         verify: steam.get("verify").and_then(Value::as_bool) == Some(true),
     })
 }

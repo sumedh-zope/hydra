@@ -1788,6 +1788,7 @@
     "steam_room_uninstalled": "Uninstalled from Steam",
     "steam_room_update_started": "Updating the game in the background. Follow it on the Downloads page",
     "steam_room_update_available": "Build {{build}} is available",
+    "steam_room_update_new_dlc": "{{count}} owned DLC to install",
     "steam_room_verify_label": "Update and repair",
     "steam_room_verify_description": "Checks every file against Steam's latest build, then downloads what's missing, changed or out of date.",
     "steam_room_verify": "Check files",

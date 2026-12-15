@@ -192,6 +192,29 @@ pub fn read_field(library: &Path, app_id: u32, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The depot ids under an existing manifest's `InstalledDepots`.
+pub fn installed_depots(library: &Path, app_id: u32) -> Vec<u32> {
+    let Ok(text) = std::fs::read_to_string(path(library, app_id)) else {
+        return Vec::new();
+    };
+    let Ok(kv) = steamroom::types::key_value::parse_text_kv(&text) else {
+        return Vec::new();
+    };
+    let steamroom::types::key_value::KvValue::Children(children) = &kv.value else {
+        return Vec::new();
+    };
+    children
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("InstalledDepots"))
+        .and_then(|(_, depots)| match &depots.value {
+            steamroom::types::key_value::KvValue::Children(depots) => {
+                Some(depots.keys().filter_map(|id| id.parse().ok()).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 /// The `StateFlags` of an existing manifest, if there is one.
 pub fn read_state_flags(library: &Path, app_id: u32) -> Option<u32> {
     let text = std::fs::read_to_string(path(library, app_id)).ok()?;

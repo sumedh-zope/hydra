@@ -163,6 +163,7 @@ fn main() {
         branch: args.branch.clone(),
         language: args.language.clone(),
         owned_dlc: HashSet::new(),
+        find_owned_dlc: true,
         verify: args.verify,
     };
     let progress = Arc::new(Progress::default());

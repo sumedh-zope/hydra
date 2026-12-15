@@ -210,6 +210,7 @@ impl Library {
             branch: "public".into(),
             language: "english".into(),
             owned_dlc: HashSet::from([DLC_APP]),
+            find_owned_dlc: false,
             verify,
         }
     }

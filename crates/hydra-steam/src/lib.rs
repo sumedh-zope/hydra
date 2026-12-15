@@ -30,11 +30,13 @@
 pub mod account;
 pub mod app_info;
 pub mod appmanifest;
+pub mod dlc;
 mod error;
 pub mod install;
 pub mod qr;
 pub mod runtime;
 pub mod session;
+pub mod store;
 pub mod stored;
 pub mod throttle;
 pub mod uninstall;

@@ -10,7 +10,7 @@
 //!   redistributables) are left to the Steam client, which installs them on
 //!   the game's first launch.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use steamroom::types::key_value::{KeyValue, KvValue};
 
@@ -231,6 +231,21 @@ impl AppDetails {
         }
     }
 
+    /// The DLC depots `target` would add if every DLC were owned, as
+    /// (depot, DLC app id), in depot order.
+    pub fn dlc_depots(&self, target: &Target) -> Vec<(u32, u32)> {
+        let dlc_of: HashMap<u32, u32> = self
+            .depots
+            .iter()
+            .filter_map(|d| Some((d.id, d.dlc_app_id?)))
+            .collect();
+        let all: HashSet<u32> = dlc_of.values().copied().collect();
+        self.select(target, &all)
+            .into_iter()
+            .filter_map(|s| Some((s.depot, *dlc_of.get(&s.depot)?)))
+            .collect()
+    }
+
     /// The depots to install for `target`, in id order. `owned_dlc` holds
     /// the DLC app ids the account owns.
     pub fn select(&self, target: &Target, owned_dlc: &HashSet<u32>) -> Vec<Selected> {
@@ -442,6 +457,18 @@ mod tests {
     fn a_language_adds_its_depot() {
         let selected = details().select(&target(Os::Windows, "french", "public"), &HashSet::new());
         assert_eq!(depots(&selected), [621, 622, 624]);
+    }
+
+    #[test]
+    fn the_dlc_depots_are_those_owning_would_add() {
+        let dlc = details().dlc_depots(&target(Os::Windows, "english", "public"));
+        assert_eq!(dlc, [(626, 999)]);
+        // none on a branch without the DLC's manifest
+        assert!(
+            details()
+                .dlc_depots(&target(Os::Windows, "english", "beta"))
+                .is_empty()
+        );
     }
 
     #[test]

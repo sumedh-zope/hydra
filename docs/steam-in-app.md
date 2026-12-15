@@ -16,9 +16,9 @@ before (`steam://install`, `steam://uninstall`, the OpenID sign-in).
 | --- | --- |
 | Settings › Integrations › Steam on this device | Sign in with a QR code from the Steam mobile app, or the account name and password with Steam Guard. Hydra keeps the refresh token, sealed with the OS key store, never the password. |
 | Library sync | Reads go through the signed-in session first (when it's the linked account), the browser session after a failure. |
-| Install on Steam | The install joins the download queue (`Downloader::Steam`, 17): with more than one Steam library a menu (desktop) or one source per library (Big Picture) asks where, with each drive's free space; the files go straight there, then an `appmanifest_<id>.acf` makes the Steam client see the install as its own. It stops before downloading when the drive can't hold what's left to write, and follows the download speed limit live. A failure shows a toast with the reason; an expired sign-in opens the sign-in window. |
+| Install on Steam | The install joins the download queue (`Downloader::Steam`, 17): with more than one Steam library a menu (desktop) or one source per library (Big Picture) asks where, with each drive's free space; the files go straight there, then an `appmanifest_<id>.acf` makes the Steam client see the install as its own. Owned DLC with files of their own install with it: the store service (`StoreBrowse.GetItems` with the user's filters) says which DLC the account owns in a few calls, and a DLC the store doesn't know is checked by asking for one of its depot keys. It stops before downloading when the drive can't hold what's left to write, and follows the download speed limit live. A failure shows a toast with the reason; an expired sign-in opens the sign-in window. |
 | Game options › Danger zone › Update and repair (also Big Picture's game settings › Danger Zone) | Every file is checked against Steam's latest build, and what's missing, changed or out of date downloads. |
-| Game hero › Update | When Steam has a newer build than the appmanifest records (checked with a short session, at most every 30 minutes per game), Update and Play without updating take Play's place; Updating… while the update runs. |
+| Game hero › Update | When Steam has a newer build than the appmanifest records, or the account owns DLC the install lacks (the store alone, no per-depot check) (checked with a short session, at most every 30 minutes per game), Update and Play without updating take Play's place; Updating… while the update runs. |
 | Game options › Remove files | The folder the game's own appmanifest names (a plain folder name inside `steamapps/common` only), then the manifest. |
 | Play (a game in its Steam install) | Steam starts with `-silent` first when it isn't running, and the launch waits until it's up (a minute at most), so only the game appears. |
 
@@ -96,27 +96,41 @@ Team Fortress 2 for these.
 | 4.4 | The same from Big Picture: the game's settings › Danger Zone › Check files. | The same. |
 | 4.5 | Start an update in the Steam client itself, then press Check files in Hydra. | A toast: "Steam is updating this game right now. Try again once it's done." Steam's update is left alone. |
 
-### 5. Play
+### 5. DLC
+
+A game with several DLC that have files of their own, where the account
+owns some and not others (any Paradox or simulator game; a free DLC works
+as an owned one).
 
 | # | Do | Expect |
 | --- | --- | --- |
-| 5.1 | Steam closed. Set Spacewar's executable if asked, then Play. | Steam starts in the tray without its window; Spacewar opens. |
-| 5.2 | Play again with Steam already running. | It opens at once. |
-| 5.3 | Hydra installed the game while the Steam client was open (install it again with Steam running). | Steam picks it up as installed without a restart, or after one. Note which. |
+| 5.1 | Install the game from Hydra. | `info.txt` says `store: N of M DLC owned`, with N matching the account. The owned DLC's depots are in the appmanifest's `InstalledDepots` with their `dlcappid`; the others aren't. The Steam client shows the owned DLC as installed. |
+| 5.2 | Start the game. | The owned DLC are there in-game. |
+| 5.3 | Claim a free DLC of the game on the store, then open its page in Hydra (restart Hydra first: the check is kept for 30 minutes). | Update shows, its tooltip says 1 owned DLC to install. Update installs just that DLC's depot. |
+| 5.4 | If you own a DLC that's no longer on the store: install its game. | `info.txt` says DLC unknown to the store were checked by depot key, and the delisted DLC installs. |
+| 5.5 | A family-shared game with DLC (if your family group has one). | Note what installs: whether the store counts the sharer's DLC is unknown. |
 
-### 6. Removal
-
-| # | Do | Expect |
-| --- | --- | --- |
-| 6.1 | Options › Remove files on a game Hydra installed. | Its folder and appmanifest go; other games in `steamapps/common` stay; Steam shows it as not installed. |
-| 6.2 | Remove files while the game runs. | Refused: "Close the game first." |
-| 6.3 | Remove files on a game the Steam client installed. | The same as 6.1. |
-
-### 7. Switch off
+### 6. Play
 
 | # | Do | Expect |
 | --- | --- | --- |
-| 7.1 | Restart with `HYDRA_STEAM_ROOM=0`. | Install opens Steam (`steam://install`) as before; no Steam on this device in Settings; Check files and Update are gone. |
+| 6.1 | Steam closed. Set Spacewar's executable if asked, then Play. | Steam starts in the tray without its window; Spacewar opens. |
+| 6.2 | Play again with Steam already running. | It opens at once. |
+| 6.3 | Hydra installed the game while the Steam client was open (install it again with Steam running). | Steam picks it up as installed without a restart, or after one. Note which. |
+
+### 7. Removal
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 7.1 | Options › Remove files on a game Hydra installed. | Its folder and appmanifest go; other games in `steamapps/common` stay; Steam shows it as not installed. |
+| 7.2 | Remove files while the game runs. | Refused: "Close the game first." |
+| 7.3 | Remove files on a game the Steam client installed. | The same as 7.1. |
+
+### 8. Switch off
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 8.1 | Restart with `HYDRA_STEAM_ROOM=0`. | Install opens Steam (`steam://install`) as before; no Steam on this device in Settings; Check files and Update are gone. |
 
 ## Removing the old path (later)
 
