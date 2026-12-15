@@ -3,9 +3,10 @@
 //! build than its appmanifest records, or the account owns DLC the install
 //! lacks.
 //!
-//! The check opens a short Steam session on a worker (with Hydra's own
-//! Steam sign-in) and is kept for [`CHECK_EVERY`] per app, so moving
-//! between pages doesn't sign in again. The update itself goes through the
+//! The check runs on a worker over the Steam session the app's reads share
+//! (`hydra_steam::shared`, with Hydra's own Steam sign-in; the game page
+//! sync on the same page uses it too). Its answer is kept for
+//! [`CHECK_EVERY`] per app. The update itself goes through the
 //! download queue (`steam_downloads::update`), which also installs owned
 //! DLC the game lacks. `HYDRA_DEV_STEAM_UPDATE=<build>` and
 //! `HYDRA_DEV_STEAM_NEW_DLC=<count>` pretend Steam has that build or that
@@ -187,7 +188,11 @@ impl GamePage {
         let weak = cx.entity().downgrade();
         ui_thread::spawn(
             "steam-update-check",
-            move || hydra_steam::update::check(&account, &library, app_id, "public"),
+            move || {
+                hydra_steam::shared::with_shared(&account, |session| {
+                    session.check_update(&library, app_id, "public")
+                })
+            },
             move |result, cx| {
                 let (latest, new_dlc) = match result {
                     Ok(latest) => (latest.build, latest.new_dlc.len()),

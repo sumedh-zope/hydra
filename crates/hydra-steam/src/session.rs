@@ -102,6 +102,12 @@ impl Session {
         Ok(reply.body.to_vec())
     }
 
+    /// Tells Steam the connection is alive (it closes a silent one). Sent
+    /// between other requests' turns: it has no answer to wait for.
+    pub async fn heartbeat(&self) -> Result<()> {
+        Ok(self.client.send_heartbeat().await?)
+    }
+
     /// Download servers for this machine's region.
     pub async fn cdn_servers(&self) -> Result<Vec<CdnServer>> {
         let _turn = self.turn.lock().await;
@@ -153,6 +159,21 @@ impl BlockingSession {
 
     pub fn call_service(&self, method: &str, body: &[u8]) -> Result<Vec<u8>> {
         crate::runtime::block_on(self.session.call_service(method, body))
+    }
+
+    /// What Steam has for the game installed in `library` (see
+    /// [`crate::update::check`]).
+    pub fn check_update(
+        &self,
+        library: &std::path::Path,
+        app_id: u32,
+        branch: &str,
+    ) -> Result<crate::update::Latest> {
+        crate::runtime::block_on(crate::update::check(&self.session, library, app_id, branch))
+    }
+
+    pub(crate) async fn heartbeat(&self) -> Result<()> {
+        self.session.heartbeat().await
     }
 }
 

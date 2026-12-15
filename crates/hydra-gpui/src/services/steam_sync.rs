@@ -334,11 +334,12 @@ fn community_client() -> &'static reqwest::blocking::Client {
     })
 }
 
-/// Hydra's own Steam sign-in (services/steam_room.rs) for the store reads:
-/// a session opened on the first call and kept for the run.
+/// Hydra's own Steam sign-in (services/steam_room.rs) for the store reads,
+/// on the session the app's Steam reads share (`hydra_steam::shared`). A
+/// sign-in that failed isn't tried again for the rest of the run.
 struct DeviceSteam {
     account: hydra_steam::account::Account,
-    session: Mutex<Option<Result<Arc<hydra_steam::session::BlockingSession>, String>>>,
+    failed: Mutex<Option<String>>,
 }
 
 impl DeviceSteam {
@@ -347,21 +348,21 @@ impl DeviceSteam {
         account.steam_id?;
         Some(DeviceSteam {
             account,
-            session: Mutex::new(None),
+            failed: Mutex::new(None),
         })
     }
 
     fn session(&self) -> Result<Arc<hydra_steam::session::BlockingSession>, SteamError> {
-        let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let opened = slot.get_or_insert_with(|| {
-            hydra_steam::session::BlockingSession::open(&self.account)
-                .map(Arc::new)
-                .map_err(|error| {
-                    log::warn!(target: "steam-sync", "Hydra's Steam sign-in didn't open: {error}");
-                    error.code().to_string()
-                })
-        });
-        opened.clone().map_err(SteamError::Other)
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(code) = failed.as_ref() {
+            return Err(SteamError::Other(code.clone()));
+        }
+        hydra_steam::shared::shared(&self.account).map_err(|error| {
+            log::warn!(target: "steam-sync", "Hydra's Steam sign-in didn't open: {error}");
+            let code = error.code().to_string();
+            *failed = Some(code.clone());
+            SteamError::Other(code)
+        })
     }
 }
 
@@ -376,6 +377,13 @@ impl hydra_core::steam_client_access::ServiceCalls for DeviceSteam {
     fn call(&self, method: &str, body: &[u8]) -> Result<Vec<u8>, SteamError> {
         let session = self.session()?;
         session.call_service(method, body).map_err(|error| {
+            // the connection, not Steam's answer: the next call signs in again
+            if matches!(
+                error,
+                hydra_steam::Error::Steam(_) | hydra_steam::Error::Io(_)
+            ) {
+                hydra_steam::shared::forget_session(&session);
+            }
             let status = match error {
                 hydra_steam::Error::Denied => 403,
                 hydra_steam::Error::RateLimited => 429,

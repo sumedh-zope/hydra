@@ -36,6 +36,7 @@ pub mod install;
 pub mod qr;
 pub mod runtime;
 pub mod session;
+pub mod shared;
 pub mod store;
 pub mod stored;
 pub mod throttle;

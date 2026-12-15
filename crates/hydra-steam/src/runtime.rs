@@ -19,6 +19,14 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// Runs `future` on the crate's runtime in the background.
+pub(crate) fn spawn<F>(future: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    runtime().spawn(future);
+}
+
 /// Runs `future` on the crate's runtime and blocks the calling thread until
 /// it ends. Not for the runtime's own threads (tokio panics there).
 pub fn block_on<F: Future>(future: F) -> F::Output {

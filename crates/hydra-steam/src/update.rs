@@ -4,11 +4,9 @@
 use std::path::Path;
 
 use crate::Result;
-use crate::account::Account;
 use crate::app_info::{AppDetails, Target};
 use crate::appmanifest;
 use crate::dlc::{SessionProbe, find_owned};
-use crate::runtime::block_on;
 use crate::session::Session;
 
 /// The build the library's appmanifest records for the app.
@@ -37,12 +35,12 @@ fn missing(candidates: Vec<(u32, u32)>, installed: &[u32]) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// Blocking: the branch's current build and the owned DLC the install in
-/// `library` lacks, from Steam (a short session; the store alone says
-/// which DLC are owned, so a check stays a few calls).
-pub fn check(account: &Account, library: &Path, app_id: u32, branch: &str) -> Result<Latest> {
-    block_on(async {
-        let session = Session::open(&account.account_name, &account.refresh_token).await?;
+/// The branch's current build and the owned DLC the install in `library`
+/// lacks, over `session` (the store alone says which DLC are owned, so a
+/// check stays a few calls). Blocking callers use
+/// [`crate::session::BlockingSession::check_update`].
+pub async fn check(session: &Session, library: &Path, app_id: u32, branch: &str) -> Result<Latest> {
+    {
         let details = AppDetails::parse(app_id, &session.app_info(app_id).await?);
         let language = appmanifest::read_field(library, app_id, "language")
             .filter(|l| !l.is_empty())
@@ -58,7 +56,7 @@ pub fn check(account: &Account, library: &Path, app_id: u32, branch: &str) -> Re
             &appmanifest::installed_depots(library, app_id),
         );
         let probe = SessionProbe {
-            session: &session,
+            session,
             app: app_id,
             language: &language,
         };
@@ -69,7 +67,7 @@ pub fn check(account: &Account, library: &Path, app_id: u32, branch: &str) -> Re
             build: details.build_id(branch),
             new_dlc,
         })
-    })
+    }
 }
 
 /// The build to update to: Steam's, when both are known and differ.

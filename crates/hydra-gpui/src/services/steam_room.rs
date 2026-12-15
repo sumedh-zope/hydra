@@ -136,6 +136,7 @@ pub fn sign_out(cx: &mut App) {
         return;
     }
     log::info!(target: "steam-room", "Signed out of Steam on this device");
+    hydra_steam::shared::forget();
     SIGNED.with(|s| *s.borrow_mut() = Some(None));
     cx.refresh_windows();
 }
@@ -152,6 +153,7 @@ pub fn expire(cx: &mut App) {
         return;
     }
     log::warn!(target: "steam-room", "The Steam sign-in on this device expired");
+    hydra_steam::shared::forget();
     SIGNED.with(|s| *s.borrow_mut() = Some(None));
     cx.refresh_windows();
 }
