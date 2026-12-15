@@ -117,6 +117,7 @@ as an owned one).
 | 6.1 | Steam closed. Set Spacewar's executable if asked, then Play. | Steam starts in the tray without its window; Spacewar opens. |
 | 6.2 | Play again with Steam already running. | It opens at once. |
 | 6.3 | Hydra installed the game while the Steam client was open (install it again with Steam running). | Steam picks it up as installed without a restart, or after one. Note which. |
+| 6.4 | Open the page of a game Steam imported and installed, then another within a minute. Wait three minutes. | `info.txt` has one `shared session opened` for both pages (the page sync and the update check share it), then `shared session closed (idle)`. No `shared session lost` while in use. |
 
 ### 7. Removal
 
