@@ -188,6 +188,9 @@ update reports off.
    Wayland desktop instead.
 2. **Watch memory and frame time**: the `HYDRA_FRAME_STATS=1` and
    `GPUI_DAMAGE_STATS=1` counters.
+3. **Run the unit tests**: `cargo test --workspace` (CI's Lint job runs
+   them). They must not reach the network or a real Steam, Epic or game
+   install: use fixtures and temporary folders.
 
 ## Layout
 
@@ -210,7 +213,7 @@ crates/hydra-media/           image loader, video engine
 crates/hydra-store/           Steam store client, Hydra API artwork, Steam HTML
 crates/hydra-launch/          launching games, process watching
 crates/hydra-downloads/, hydra-torrent/, hydra-archive/, hydra-cloud-save/,
-hydra-emulators/, hydra-epic/, hydra-capture/
+hydra-emulators/, hydra-epic/, hydra-steam/, hydra-capture/
   (hydra-torrent/bridge/ is the C++ libtorrent bridge)
 assets/                       the locales (shared with web/), Big Picture's
                               locales and sounds, emulation and cloud gift art

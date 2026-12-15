@@ -132,7 +132,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Something to build: $code; the web app: $web; save-stats schemas: $save_stats"
 
-  # rustfmt and clippy; Hydra has no tests. A release skips it: its commit was
+  # rustfmt, clippy and the unit tests. A release skips it: its commit was
   # linted on main.
   lint:
     name: Lint
@@ -177,6 +177,11 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets
+
+      # The unit tests: none reaches the network or a real install, so they
+      # run on every change.
+      - name: Test
+        run: cargo test --locked --workspace
 
       # On pull requests, only run the schemas pass when hydra-save-stats or
       # dependencies changed; always run on main/manual runs to catch new
