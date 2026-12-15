@@ -906,7 +906,7 @@ impl GamePage {
                     .map(repack_row)
                     // install through Steam, then close
                     .on_click(cx.listener(move |page: &mut GamePage, _, _, cx| {
-                        install_on_steam(&app_id);
+                        crate::services::steam_downloads::install(&app_id, cx);
                         page.close_repacks(cx);
                     }))
                     .child(
@@ -1940,15 +1940,6 @@ impl GamePage {
             },
         ))
     }
-}
-
-/// Installs through Steam: steam://install/<appid>
-fn install_on_steam(app_id: &str) {
-    if app_id.is_empty() || !app_id.chars().all(|c| c.is_ascii_digit()) {
-        return;
-    }
-    crate::services::checkout::open_external(&format!("steam://install/{app_id}"));
-    crate::services::steam_install_watch::watch_app_install(app_id);
 }
 
 /// button.button--dark.repacks-modal__repack-button: 8px corners, 16px in

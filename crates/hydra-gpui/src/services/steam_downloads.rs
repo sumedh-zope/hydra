@@ -1,0 +1,589 @@
+//! Steam installs in the download queue: the queue's `Downloader::Steam`
+//! records run here, on hydra-steam's own client, with the signed-in
+//! account (Settings › Integrations › Steam (in app)). The files go
+//! straight into a Steam library and an `appmanifest_<id>.acf` makes the
+//! Steam client see the install as its own.
+//!
+//! A record (`steam:<appid>`, downloader 17) carries its own object:
+//! `"steam": {appId, library, branch, language, verify, error}`. One
+//! install runs at a time (the queue's single slot).
+//!
+//! Test switch: `HYDRA_STEAM_DRY_RUN=1` replaces the install with about
+//! 12 seconds of made-up progress that writes nothing and talks to no one.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use hydra_downloads::layout::Download;
+use hydra_downloads::manager::{EpicProgress, EpicTransfers};
+use hydra_steam::Cancel;
+use hydra_steam::install::{self, Outcome, Progress, Snapshot, Stage};
+use serde_json::{Value, json};
+
+use super::steam_room;
+
+/// The queue's number for Steam (`Downloader::Steam`).
+pub const STEAM_DOWNLOADER: i64 = 17;
+
+const DRY_RUN_BYTES: u64 = 3 << 30;
+const DRY_RUN_TIME: Duration = Duration::from_secs(12);
+
+/// Where the bytes come from.
+enum Live {
+    Real(Arc<Progress>),
+    Fake(Instant),
+}
+
+impl Live {
+    fn snapshot(&self) -> Snapshot {
+        match self {
+            Live::Real(progress) => progress.snapshot(),
+            Live::Fake(started) => fake_snapshot(started.elapsed()),
+        }
+    }
+}
+
+/// Made-up progress: a second connecting, a second preparing, the bytes,
+/// then a second finishing.
+fn fake_snapshot(elapsed: Duration) -> Snapshot {
+    let second = Duration::from_secs(1);
+    let downloading = DRY_RUN_TIME - second * 3;
+    let (stage, bytes) = if elapsed < second {
+        (Stage::Connecting, 0)
+    } else if elapsed < second * 2 {
+        (Stage::Preparing, 0)
+    } else if elapsed < second * 2 + downloading {
+        let part = (elapsed - second * 2).as_secs_f64() / downloading.as_secs_f64();
+        (Stage::Downloading, (DRY_RUN_BYTES as f64 * part) as u64)
+    } else if elapsed < DRY_RUN_TIME {
+        (Stage::Finishing, DRY_RUN_BYTES)
+    } else {
+        (Stage::Done, DRY_RUN_BYTES)
+    };
+    Snapshot {
+        stage,
+        bytes_done: bytes,
+        bytes_total: if matches!(stage, Stage::Downloading | Stage::Finishing | Stage::Done) {
+            DRY_RUN_BYTES
+        } else {
+            0
+        },
+        files_done: 0,
+        files_total: 0,
+    }
+}
+
+/// The speed over the last polls.
+#[derive(Default)]
+struct Rate {
+    last: Option<(Instant, u64)>,
+    speed: f64,
+}
+
+impl Rate {
+    fn update(&mut self, now: Instant, bytes: u64) -> f64 {
+        if let Some((then, before)) = self.last {
+            let seconds = now.duration_since(then).as_secs_f64();
+            if seconds >= 0.5 {
+                let current = bytes.saturating_sub(before) as f64 / seconds;
+                // smoothed, so one slow poll doesn't swing it
+                self.speed = if self.speed == 0.0 {
+                    current
+                } else {
+                    self.speed * 0.6 + current * 0.4
+                };
+                self.last = Some((now, bytes));
+            }
+        } else {
+            self.last = Some((now, bytes));
+        }
+        self.speed
+    }
+}
+
+struct Running {
+    id: String,
+    live: Live,
+    cancel: Cancel,
+    outcome: Arc<Mutex<Option<Outcome>>>,
+    rate: Rate,
+    worker: Option<JoinHandle<()>>,
+}
+
+static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+fn running() -> std::sync::MutexGuard<'static, Option<Running>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The record's Steam object.
+fn own(download: &Download) -> Option<&serde_json::Map<String, Value>> {
+    download.get("steam").and_then(Value::as_object)
+}
+
+/// The install the record asks for, with the signed-in account.
+fn request(download: &Download) -> Result<install::Request, String> {
+    let account = steam_room::device_account()
+        .or_else(dry_run_account)
+        .ok_or("steam-sign-in-required")?;
+    let steam = own(download).ok_or("steam-invalid-download")?;
+    let app_id = steam
+        .get("appId")
+        .and_then(Value::as_u64)
+        .and_then(|id| u32::try_from(id).ok())
+        .or_else(|| {
+            download
+                .get("objectId")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse().ok())
+        })
+        .ok_or("steam-invalid-download")?;
+    let library = steam
+        .get("library")
+        .and_then(Value::as_str)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .ok_or("steam-not-installed")?;
+    let text = |key: &str, default: &str| {
+        steam
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default)
+            .to_string()
+    };
+    Ok(install::Request {
+        app_id,
+        account_name: account.account_name,
+        refresh_token: account.refresh_token,
+        steam_id: account.steam_id,
+        library,
+        state_dir: state_dir(app_id),
+        branch: text("branch", "public"),
+        language: text("language", "english"),
+        owned_dlc: Default::default(),
+        verify: steam.get("verify").and_then(Value::as_bool) == Some(true),
+    })
+}
+
+/// Hydra's records of an app's Steam install (the installed manifests, for
+/// the next update's delta).
+pub fn state_dir(app_id: u32) -> PathBuf {
+    hydra_db::paths::native_user_data()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("steam")
+        .join(app_id.to_string())
+}
+
+/// A dry run with the mock account (`HYDRA_DEV_STEAM_ROOM_ACCOUNT`) has no
+/// token: it never reaches Steam.
+fn dry_run_account() -> Option<hydra_steam::account::Account> {
+    let signed = (dry_run() && steam_room::enabled_anywhere())
+        .then(steam_room::signed)
+        .flatten()?;
+    Some(hydra_steam::account::Account {
+        account_name: signed.account_name,
+        steam_id: signed.steam_id,
+        refresh_token: String::new(),
+    })
+}
+
+fn dry_run() -> bool {
+    matches!(
+        std::env::var("HYDRA_STEAM_DRY_RUN").ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+struct Transfers;
+
+impl EpicTransfers for Transfers {
+    fn start(
+        &self,
+        download: &Download,
+        on_failure: Box<dyn Fn(String) + Send + Sync>,
+        is_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(), String> {
+        let id = hydra_downloads::layout::id(download);
+        let request = request(download)?;
+        stop(&id);
+        let cancel = Cancel::new();
+        let outcome = Arc::new(Mutex::new(None));
+        let (live, worker) = if dry_run() {
+            let started = Instant::now();
+            let cancel = cancel.clone();
+            let outcome = outcome.clone();
+            let request = request.clone();
+            let worker = std::thread::Builder::new()
+                .name("steam-install".into())
+                .spawn(move || {
+                    while started.elapsed() < DRY_RUN_TIME {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    *outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(Outcome {
+                        install_dir: request
+                            .library
+                            .join("steamapps")
+                            .join("common")
+                            .join(request.app_id.to_string()),
+                        appmanifest: request
+                            .library
+                            .join("steamapps")
+                            .join(format!("appmanifest_{}.acf", request.app_id)),
+                        build_id: 0,
+                        size: DRY_RUN_BYTES,
+                        depots: Vec::new(),
+                    });
+                })
+                .map_err(|_| "steam-unavailable".to_string())?;
+            (Live::Fake(started), worker)
+        } else {
+            let progress = Arc::new(Progress::default());
+            let worker = {
+                let progress = progress.clone();
+                let cancel = cancel.clone();
+                let outcome = outcome.clone();
+                std::thread::Builder::new()
+                    .name("steam-install".into())
+                    .spawn(
+                        move || match install::install(&request, &progress, &cancel) {
+                            Ok(done) => {
+                                log::info!(
+                                    "[steam] app {} installed: build {}",
+                                    request.app_id,
+                                    done.build_id
+                                );
+                                *outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(done);
+                            }
+                            Err(hydra_steam::Error::Cancelled) => {}
+                            Err(error) => {
+                                log::error!(
+                                    "[steam] app {} install failed: {error}",
+                                    request.app_id
+                                );
+                                if is_current() {
+                                    on_failure(error.code().to_string());
+                                }
+                            }
+                        },
+                    )
+                    .map_err(|_| "steam-unavailable".to_string())?
+            };
+            (Live::Real(progress), worker)
+        };
+        *running() = Some(Running {
+            id,
+            live,
+            cancel,
+            outcome,
+            rate: Rate::default(),
+            worker: Some(worker),
+        });
+        Ok(())
+    }
+
+    fn progress(&self, download: &Download) -> Option<EpicProgress> {
+        let id = hydra_downloads::layout::id(download);
+        let mut guard = running();
+        let running = guard.as_mut().filter(|r| r.id == id)?;
+        let snapshot = running.live.snapshot();
+        let outcome = running
+            .outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let speed = running.rate.update(Instant::now(), snapshot.bytes_done);
+        Some(record_progress(
+            download,
+            &snapshot,
+            outcome.as_ref(),
+            speed,
+        ))
+    }
+
+    fn stop(&self, id: &str) {
+        stop(id);
+    }
+}
+
+/// Cancels the install of `id` (if it runs) and waits for its worker.
+fn stop(id: &str) {
+    let taken = {
+        let mut guard = running();
+        if guard.as_ref().is_some_and(|r| r.id == id) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(mut running) = taken {
+        running.cancel.cancel();
+        if let Some(worker) = running.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// The record as the queue keeps it while the install runs, and what the
+/// Downloads page shows.
+fn record_progress(
+    download: &Download,
+    snapshot: &Snapshot,
+    outcome: Option<&Outcome>,
+    speed: f64,
+) -> EpicProgress {
+    let mut current = download.clone();
+    let complete = outcome.is_some();
+    let total = outcome.map(|o| o.size).unwrap_or(snapshot.bytes_total);
+    let done = if complete {
+        total
+    } else {
+        snapshot.bytes_done.min(total.max(snapshot.bytes_done))
+    };
+    let progress = if complete { 1.0 } else { snapshot.fraction() };
+    current.insert(
+        "status".into(),
+        json!(if complete { "complete" } else { "active" }),
+    );
+    current.insert("bytesDownloaded".into(), json!(done));
+    current.insert("fileSize".into(), json!(total));
+    current.insert("progress".into(), json!(progress));
+    if let Some(outcome) = outcome {
+        if let Some(name) = outcome.install_dir.file_name() {
+            current.insert("folderName".into(), json!(name.to_string_lossy()));
+        }
+        if let Some(parent) = outcome.install_dir.parent() {
+            current.insert("downloadPath".into(), json!(parent.to_string_lossy()));
+        }
+    }
+    let time_remaining = if speed > 0.0 && total > done {
+        (total - done) as f64 / speed * 1000.0
+    } else {
+        -1.0
+    };
+    EpicProgress {
+        download: current,
+        progress,
+        download_speed: if complete { 0.0 } else { speed },
+        time_remaining,
+        is_downloading_metadata: !complete
+            && matches!(snapshot.stage, Stage::Connecting | Stage::Preparing),
+        is_checking_files: !complete && snapshot.stage == Stage::Finishing,
+    }
+}
+
+/// The Steam downloader the download queue installs at startup.
+pub fn transfers() -> Arc<dyn EpicTransfers> {
+    Arc::new(Transfers)
+}
+
+/// The Steam library new installs go to: the first of Steam's library
+/// folders, else Steam's own folder.
+pub fn default_library() -> Option<PathBuf> {
+    let steam = hydra_core::steam_apps::steam_location()?;
+    Some(
+        hydra_core::steam_apps::library_folders(&steam)
+            .into_iter()
+            .next()
+            .unwrap_or(steam),
+    )
+}
+
+/// A new queue record for installing `app_id` into `library`.
+pub fn new_record(app_id: u32, library: &Path, verify: bool) -> Download {
+    let common = library.join("steamapps").join("common");
+    let record = json!({
+        "shop": "steam",
+        "objectId": app_id.to_string(),
+        "uri": "",
+        "folderName": app_id.to_string(),
+        "downloadPath": common.to_string_lossy(),
+        "downloader": STEAM_DOWNLOADER,
+        "progress": 0,
+        "bytesDownloaded": 0,
+        "fileSize": 0,
+        "shouldSeed": false,
+        "status": "paused",
+        "queued": false,
+        "timestamp": chrono::Utc::now().timestamp_millis(),
+        "extracting": false,
+        "automaticallyExtract": false,
+        "automaticallyDeleteArchiveFiles": false,
+        "steam": {
+            "appId": app_id,
+            "library": library.to_string_lossy(),
+            "branch": "public",
+            "language": "english",
+            "verify": verify,
+        },
+    });
+    record.as_object().cloned().unwrap_or_default()
+}
+
+/// Whether the Install buttons use the queue: the switch is on and an
+/// account is signed in.
+pub fn available() -> bool {
+    steam_room::enabled_anywhere() && steam_room::signed().is_some()
+}
+
+/// UI thread: installs `app_id` through the queue. Err(code) when it can't
+/// (no Steam library); the caller falls back to `steam://install`.
+pub fn install_in_app(app_id: &str) -> Result<(), &'static str> {
+    let app_id: u32 = app_id.parse().map_err(|_| "steam-invalid-download")?;
+    let manager = super::downloads::manager().ok_or("steam-unavailable")?;
+    let library = default_library().ok_or("steam-not-installed")?;
+    let record = new_record(app_id, &library, false);
+    hydra_downloads::layout::put(&crate::app::db(), &record);
+    manager.accept_prepared_steam(record);
+    Ok(())
+}
+
+/// UI thread: the Install on Steam buttons. With the switch on and an
+/// account signed in, the install joins the download queue; otherwise (or
+/// with no Steam library) the Steam client installs it
+/// (`steam://install/<appid>`).
+pub fn install(app_id: &str, cx: &mut gpui::App) {
+    if app_id.is_empty() || !app_id.chars().all(|c| c.is_ascii_digit()) {
+        return;
+    }
+    if available() {
+        match install_in_app(app_id) {
+            Ok(()) => {
+                crate::components::toast::success(
+                    crate::app::tr("settings.steam_room_install_started"),
+                    cx,
+                );
+                return;
+            }
+            Err(code) => log::warn!("[steam] in-app install of {app_id} unavailable: {code}"),
+        }
+    }
+    super::checkout::open_external(&format!("steam://install/{app_id}"));
+    super::steam_install_watch::watch_app_install(app_id);
+}
+
+/// `HYDRA_DEV_STEAM_INSTALL=<appid>`: presses Install on Steam for that app
+/// 3 seconds after startup (with `HYDRA_STEAM_DRY_RUN=1` for a made-up
+/// install).
+pub fn dev_hook(cx: &mut gpui::App) {
+    let Ok(app_id) = std::env::var("HYDRA_DEV_STEAM_INSTALL") else {
+        return;
+    };
+    // the game in the library (the Downloads page lists library games)
+    let now = hydra_core::library_actions::now_iso();
+    let _ = crate::app::db().put_in(
+        hydra_db::keys::GAMES,
+        &hydra_db::keys::game("steam", &app_id),
+        &json!({
+            "title": format!("Steam app {app_id}"),
+            "shop": "steam",
+            "objectId": app_id,
+            "remoteId": null,
+            "isDeleted": false,
+            "playTimeInMilliseconds": 0,
+            "lastTimePlayed": null,
+            "executablePath": null,
+            "iconUrl": null,
+            "libraryHeroImageUrl": null,
+            "logoImageUrl": null,
+            "createdAt": now,
+            "updatedAt": now,
+        }),
+    );
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_secs(3)).await;
+        cx.update(|cx| install(&app_id, cx));
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_progress_runs_through_the_stages() {
+        assert_eq!(fake_snapshot(Duration::ZERO).stage, Stage::Connecting);
+        assert_eq!(
+            fake_snapshot(Duration::from_millis(1500)).stage,
+            Stage::Preparing
+        );
+        let middle = fake_snapshot(Duration::from_secs(6));
+        assert_eq!(middle.stage, Stage::Downloading);
+        assert!(middle.bytes_done > 0 && middle.bytes_done < DRY_RUN_BYTES);
+        assert_eq!(
+            fake_snapshot(DRY_RUN_TIME - Duration::from_millis(500)).stage,
+            Stage::Finishing
+        );
+        assert_eq!(fake_snapshot(DRY_RUN_TIME).stage, Stage::Done);
+    }
+
+    #[test]
+    fn speed_is_measured_between_polls() {
+        let mut rate = Rate::default();
+        let start = Instant::now();
+        assert_eq!(rate.update(start, 0), 0.0);
+        let speed = rate.update(start + Duration::from_secs(2), 2_000_000);
+        assert!((speed - 1_000_000.0).abs() < 1.0);
+        // too soon: the same speed
+        assert_eq!(
+            rate.update(start + Duration::from_millis(2100), 9_000_000),
+            speed
+        );
+    }
+
+    #[test]
+    fn the_record_follows_the_install() {
+        let library = Path::new("/games/steam");
+        let record = new_record(440, library, false);
+        assert_eq!(record["downloader"], json!(STEAM_DOWNLOADER));
+        assert_eq!(record["steam"]["appId"], json!(440));
+        assert_eq!(hydra_downloads::layout::id(&record), "steam:440");
+
+        let running = Snapshot {
+            stage: Stage::Downloading,
+            bytes_done: 250,
+            bytes_total: 1000,
+            files_done: 1,
+            files_total: 4,
+        };
+        let status = record_progress(&record, &running, None, 100.0);
+        assert_eq!(status.download["status"], json!("active"));
+        assert_eq!(status.download["bytesDownloaded"], json!(250));
+        assert_eq!(status.download["fileSize"], json!(1000));
+        assert!((status.progress - 0.25).abs() < 1e-9);
+        assert!((status.time_remaining - 7500.0).abs() < 1e-6);
+        assert!(!status.is_downloading_metadata && !status.is_checking_files);
+
+        let connecting = Snapshot {
+            stage: Stage::Connecting,
+            ..running
+        };
+        assert!(record_progress(&record, &connecting, None, 0.0).is_downloading_metadata);
+
+        let outcome = Outcome {
+            install_dir: library.join("steamapps/common/Team Fortress 2"),
+            appmanifest: library.join("steamapps/appmanifest_440.acf"),
+            build_id: 7,
+            size: 1200,
+            depots: Vec::new(),
+        };
+        let done = record_progress(&record, &running, Some(&outcome), 100.0);
+        assert_eq!(done.download["status"], json!("complete"));
+        assert_eq!(done.download["folderName"], json!("Team Fortress 2"));
+        assert_eq!(done.download["fileSize"], json!(1200));
+        assert_eq!(done.download["bytesDownloaded"], json!(1200));
+        assert_eq!(done.progress, 1.0);
+    }
+
+    #[test]
+    fn a_record_without_an_account_does_not_start() {
+        let record = new_record(440, Path::new("/games/steam"), false);
+        assert_eq!(request(&record).unwrap_err(), "steam-sign-in-required");
+    }
+}

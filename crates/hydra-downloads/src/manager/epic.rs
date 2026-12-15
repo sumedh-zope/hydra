@@ -1,13 +1,14 @@
-//! The Epic (Legendary) downloader inside the queue. The transfer itself is
-//! the app's [`EpicTransfers`] (hydra-epic's DownloadService); the queue
-//! only starts, polls and stops it.
+//! The app's own downloaders inside the queue: Epic (Legendary) and Steam
+//! (hydra-steam). The transfer itself is the app's [`EpicTransfers`]
+//! (hydra-epic's DownloadService, or the app's Steam installs); the queue
+//! only starts, polls and stops it. The names say Epic: it came first.
 
 use std::sync::{Arc, Weak};
 
 use hydra_core::repacks::Downloader;
 use serde_json::{Value, json};
 
-use super::{Event, Manager, Progress, downloader_of};
+use super::{Event, Manager, Progress, downloader_of, is_external};
 use crate::errors::DlError;
 use crate::layout::{self, Download};
 
@@ -38,9 +39,28 @@ pub trait EpicTransfers: Send + Sync {
     fn stop(&self, id: &str);
 }
 
+/// The record's own object ("epic" or "steam"), which carries the error.
+fn own_key(download: &Download) -> &'static str {
+    if downloader_of(download) == Some(Downloader::Steam) {
+        "steam"
+    } else {
+        "epic"
+    }
+}
+
 fn set_epic_error(download: &mut Download, code: &str) {
-    if let Some(epic) = download.get_mut("epic").and_then(Value::as_object_mut) {
-        epic.insert("error".into(), json!(code));
+    let key = own_key(download);
+    if let Some(own) = download.get_mut(key).and_then(Value::as_object_mut) {
+        own.insert("error".into(), json!(code));
+    }
+}
+
+/// The error a start fails with when the app installed no downloader.
+fn unavailable(download: &Download) -> &'static str {
+    if downloader_of(download) == Some(Downloader::Steam) {
+        "steam-unavailable"
+    } else {
+        "legendary-unavailable"
     }
 }
 
@@ -54,15 +74,39 @@ impl Manager {
         self.epic.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Install the app's Steam downloader (once, at startup).
+    pub fn set_steam_transfers(&self, transfers: Arc<dyn EpicTransfers>) {
+        *self.steam.lock().unwrap_or_else(|e| e.into_inner()) = Some(transfers);
+    }
+
+    fn steam_transfers(&self) -> Option<Arc<dyn EpicTransfers>> {
+        self.steam.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The downloader that runs this record.
+    fn transfers_for(&self, download: &Download) -> Option<Arc<dyn EpicTransfers>> {
+        match downloader_of(download) {
+            Some(Downloader::Steam) => self.steam_transfers(),
+            _ => self.epic_transfers(),
+        }
+    }
+
     /// Starts an Epic download.
     pub(crate) fn start_epic_download(
         self: &Arc<Self>,
         download: &Download,
         id: &str,
     ) -> Result<(), DlError> {
-        let transfers = self
-            .epic_transfers()
-            .ok_or_else(|| DlError::msg("legendary-unavailable"))?;
+        let Some(transfers) = self.transfers_for(download) else {
+            let code = unavailable(download);
+            if let Some(mut current) = layout::get(&self.db, id)
+                && current.get("timestamp") == download.get("timestamp")
+            {
+                set_epic_error(&mut current, code);
+                layout::put(&self.db, &current);
+            }
+            return Err(DlError::msg(code));
+        };
         let generation = {
             let mut core = self.core();
             core.generation += 1;
@@ -106,9 +150,7 @@ impl Manager {
                     set_epic_error(&mut record, &code);
                     layout::put(&manager.db, &record);
                 }
-                if let Some(transfers) = manager.epic_transfers() {
-                    transfers.stop(&id);
-                }
+                manager.stop_epic(&id);
                 manager.handle_runtime_error(&id, &code, generation);
             });
         });
@@ -130,7 +172,7 @@ impl Manager {
                 // A preflight failure has no progress callback to repair its record.
                 transfers.stop(id);
                 if let Some(mut current) = layout::get(&self.db, id)
-                    && downloader_of(&current) == Some(Downloader::Epic)
+                    && is_external(&current)
                     && current.get("timestamp") == download.get("timestamp")
                 {
                     set_epic_error(&mut current, &code);
@@ -150,7 +192,7 @@ impl Manager {
         preparing: bool,
         generation: u64,
     ) {
-        let Some(transfers) = self.epic_transfers() else {
+        let Some(transfers) = self.transfers_for(&download) else {
             return;
         };
         let Some(status) = transfers.progress(&download) else {
@@ -226,9 +268,7 @@ impl Manager {
             core.preparing = false;
             core.epic = false;
         }
-        if let Some(transfers) = self.epic_transfers() {
-            transfers.stop(&id);
-        }
+        self.stop_epic(&id);
         let mut done = download;
         done.insert("status".into(), json!("complete"));
         done.insert("shouldSeed".into(), json!(false));
@@ -249,9 +289,13 @@ impl Manager {
         self.activate_next_queued();
     }
 
-    /// Stop the Epic transfer of `id` if it owns the slot (pause/cancel).
+    /// Stop the Epic or Steam transfer of `id` if it owns the slot
+    /// (pause/cancel). Each downloader ignores an id it doesn't run.
     pub(crate) fn stop_epic(&self, id: &str) {
         if let Some(transfers) = self.epic_transfers() {
+            transfers.stop(id);
+        }
+        if let Some(transfers) = self.steam_transfers() {
             transfers.stop(id);
         }
     }
@@ -280,6 +324,11 @@ impl Manager {
             layout::put(&self.db, &paused);
         }
         self.emit(Event::Updated);
+    }
+
+    /// [`Manager::accept_prepared_epic`] for a Steam install's record.
+    pub fn accept_prepared_steam(self: &Arc<Self>, download: Download) {
+        self.accept_prepared_epic(download);
     }
 
     /// Queues the record now; when nothing else is active, starts it (its

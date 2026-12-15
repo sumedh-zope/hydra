@@ -187,6 +187,7 @@ mod tests {
         for source in [
             include_str!("../steam_sign_in_window.rs"),
             include_str!("../pages/settings/integrations_steam_room.rs"),
+            include_str!("steam_downloads.rs"),
         ] {
             keys.extend(
                 source

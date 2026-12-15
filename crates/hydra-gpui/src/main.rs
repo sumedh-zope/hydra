@@ -629,6 +629,7 @@ fn main() {
             // HYDRA_DEV_RA_WINDOW=<s>: the RetroAchievements window after <s>
             retroachievements_window::dev_hook(cx);
             steam_sign_in_window::dev_hook(cx);
+            services::steam_downloads::dev_hook(cx);
             // HYDRA_DEV_EPIC_WINDOW=1: the Epic sign-in window on its own
             if std::env::var_os("HYDRA_DEV_EPIC_WINDOW").is_some() {
                 cx.defer(services::epic_auth_window::dev_open);

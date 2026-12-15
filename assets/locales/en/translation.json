@@ -1767,6 +1767,7 @@
     "steam_room_error_unsupported": "Steam asked for a confirmation Hydra can't handle yet. Sign in with the QR code instead.",
     "steam_room_error_expired": "Your Steam sign-in on this device expired. Sign in again.",
     "steam_room_error_unavailable": "Couldn't reach Steam. Check your connection and try again.",
+    "steam_room_install_started": "Installing in the background. Follow it on the Downloads page",
     "name_min_length": "Theme name must be at least 3 characters long",
     "import_theme": "Import theme",
     "import_theme_description": "You will import {{theme}} from the theme store",

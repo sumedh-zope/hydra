@@ -14,6 +14,8 @@ mod epic;
 mod network;
 mod orchestrate;
 mod resolve;
+#[cfg(test)]
+mod steam_tests;
 mod torrent;
 
 pub use disk::{
@@ -199,6 +201,8 @@ pub struct Manager {
     preparations: Mutex<orchestrate::Preparations>,
     /// The Epic downloader the app installs.
     epic: Mutex<Option<Arc<dyn EpicTransfers>>>,
+    /// The Steam downloader the app installs (hydra-steam).
+    steam: Mutex<Option<Arc<dyn EpicTransfers>>>,
     /// The libtorrent engine the app installs.
     torrent: Mutex<Option<Arc<dyn TorrentBridge>>>,
     /// The engine was started (with the network interface and speed limit
@@ -238,7 +242,18 @@ fn downloader_of(d: &Download) -> Option<Downloader> {
 }
 
 fn is_http(downloader: Downloader) -> bool {
-    downloader != Downloader::Torrent && downloader != Downloader::Epic
+    !matches!(
+        downloader,
+        Downloader::Torrent | Downloader::Epic | Downloader::Steam
+    )
+}
+
+/// Epic and Steam: the app's own transfers ([`EpicTransfers`]) run them.
+fn is_external(download: &Download) -> bool {
+    matches!(
+        downloader_of(download),
+        Some(Downloader::Epic | Downloader::Steam)
+    )
 }
 
 impl Manager {
@@ -271,6 +286,7 @@ impl Manager {
             prepared_real_debrid: Mutex::new(HashMap::new()),
             preparations: Mutex::new(orchestrate::Preparations::default()),
             epic: Mutex::new(None),
+            steam: Mutex::new(None),
             torrent: Mutex::new(None),
             torrent_ready: AtomicBool::new(false),
             torrent_closing: AtomicBool::new(false),
@@ -622,7 +638,7 @@ impl Manager {
             log::error!("[Downloads] Could not start {id}: {error}");
             // An Epic start wrote its error code into the record (epic.error).
             let active = match layout::get(&self.db, &id) {
-                Some(saved) if downloader_of(&saved) == Some(Downloader::Epic) => saved,
+                Some(saved) if is_external(&saved) => saved,
                 _ => active,
             };
             let failed = layout::as_paused(active, "error");
@@ -648,7 +664,7 @@ impl Manager {
         let id = layout::id(download);
         let downloader =
             downloader_of(download).ok_or_else(|| DlError::msg("Unknown downloader"))?;
-        if downloader == Downloader::Epic {
+        if matches!(downloader, Downloader::Epic | Downloader::Steam) {
             return self.start_epic_download(download, &id);
         }
         if downloader == Downloader::Torrent {
@@ -964,7 +980,7 @@ impl Manager {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
             if !matches!(layout::status(&download), "paused" | "active" | "error")
-                || (progress == 1.0 && downloader_of(&download) != Some(Downloader::Epic))
+                || (progress == 1.0 && !is_external(&download))
             {
                 return Ok(false);
             }
@@ -1174,7 +1190,7 @@ impl Manager {
                 layout::remove(&self.db, &layout::id(&download), &layout::all(&self.db));
             }
             Ok(None) => {}
-            Err(_) if downloader_of(&download) != Some(Downloader::Epic) => {
+            Err(_) if !is_external(&download) => {
                 layout::put(&self.db, &download);
                 layout::save(&self.db, state);
             }

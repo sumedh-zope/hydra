@@ -66,6 +66,7 @@ pub mod rendering;
 pub mod save_stats;
 pub mod social;
 pub mod steam_browser;
+pub mod steam_downloads;
 pub mod steam_executable_check;
 pub mod steam_install_watch;
 pub mod steam_openid;

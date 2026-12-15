@@ -78,6 +78,8 @@ pub fn init(cx: &mut App) {
     manager.set_torrent_bridge(super::torrent::bridge());
     // the managed Epic installs' transfers (built by epic::init)
     manager.set_epic_transfers(super::epic_managed::transfers());
+    // the in-app Steam installs (Settings › Integrations › Steam (in app))
+    manager.set_steam_transfers(super::steam_downloads::transfers());
     manager.set_network_interface(super::torrent::stored_binding(&super::prefs::get()));
     // the stored download speed limit
     manager.set_speed_limit(super::prefs::speed_limit(&super::prefs::get()));
@@ -216,6 +218,7 @@ fn downloader_code(downloader: Downloader) -> &'static str {
         Downloader::ArchiveOrg => "archive_org",
         Downloader::Epic => "epic",
         Downloader::FileKeeper => "filekeeper",
+        Downloader::Steam => "steam",
     }
 }
 
@@ -380,6 +383,10 @@ fn on_event(event: Event, cx: &mut App) {
             track(&game_id, DownloadStage::Completed, None);
             log::info!("[Downloads] {game_id} complete: {title}");
             crate::services::notify::download_complete(&game_id);
+            // an in-app Steam install: the game finds its appmanifest
+            if let Some(app_id) = game_id.strip_prefix("steam:") {
+                crate::services::steam_install_watch::watch_app_install(app_id);
+            }
         }
         Event::ArchiveDeletionPrompt(paths) => archive_deletion_prompt(paths, cx),
         Event::ClassicsFilesReady { game_id, folder } => {

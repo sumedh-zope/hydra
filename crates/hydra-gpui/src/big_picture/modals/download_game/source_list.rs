@@ -238,7 +238,7 @@ impl DownloadGameModal {
                     if let Some(app_id) = steam.clone() {
                         let select = Handler::new(move |window, cx| {
                             // install on Steam (a real action: never pressed in tests)
-                            install_on_steam(&app_id);
+                            crate::services::steam_downloads::install(&app_id, cx);
                             update(access, cx, |m| m.close());
                             let _ = window;
                         });
@@ -508,15 +508,6 @@ fn clear_search(access: super::Access, cx: &mut gpui::App) {
         }
         cx.notify();
     });
-}
-
-/// Installs the game on Steam: `steam://install/<appid>`.
-fn install_on_steam(app_id: &str) {
-    if app_id.is_empty() || !app_id.chars().all(|c| c.is_ascii_digit()) {
-        return;
-    }
-    crate::services::checkout::open_external(&format!("steam://install/{app_id}"));
-    crate::services::steam_install_watch::watch_app_install(app_id);
 }
 
 /// The sort select's options.
