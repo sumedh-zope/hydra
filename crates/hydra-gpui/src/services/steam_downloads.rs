@@ -408,6 +408,17 @@ pub fn show_failure(title: &str, code: &str, cx: &mut gpui::App) {
         )
     };
     let reason = tr(&format!("settings.{}", steam_room::error_key(code)));
+    // Big Picture draws its own toasts: the main window's aren't seen there
+    if crate::big_picture::is_open() {
+        crate::big_picture::components::toast::show_error(
+            heading.to_string(),
+            hydra_bp_data::toast::ToastOptions {
+                message: Some(reason.to_string()),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
     crate::components::toast::error_with(heading, reason, 8000, cx);
     match code {
         "steam-sign-in-expired" => {
@@ -684,6 +695,14 @@ fn queue(
         return Err("steam-already-downloading");
     }
     let installed = library_of(app_id);
+    // the Steam client is updating it: say so now, not after a "started"
+    // toast (the install itself checks again before it writes)
+    if installed.as_deref().is_some_and(|library| {
+        hydra_steam::appmanifest::read_state_flags(library, app_id)
+            .is_some_and(|flags| flags & hydra_steam::appmanifest::STEAM_UPDATING != 0)
+    }) {
+        return Err("steam-busy");
+    }
     let update = installed.is_some();
     let branch = match (branch, &installed) {
         (Some(branch), _) => branch.to_ascii_lowercase(),
