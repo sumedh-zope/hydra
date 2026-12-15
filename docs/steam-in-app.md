@@ -71,7 +71,8 @@ For each step note pass or fail. On a fail, copy the `[steam]` and
 | --- | --- | --- |
 | 2.1 | With one Steam library, open Spacewar's page › Download › the Steam source. | No library menu; the download joins the queue and finishes. |
 | 2.2 | Open the Steam client. | Spacewar is installed, with no update or "validating" pending, and it is in the library you expect. |
-| 2.3 | Uninstall it in Steam. Add the second library, then install again from Hydra. | A menu lists both libraries with their free space. The game goes where you picked. |
+| 2.2b | Before starting Steam, open `steamapps/appmanifest_480.acf`. Then start Steam, quit it, and open it again. | Before: only Hydra's fields (app, name, `StateFlags` 4, folder, size, build, owner, depots, language). After: Steam has rewritten it in its own layout with its own fields added, and `StateFlags` is still 4. If Steam instead marks it for update or validation, note the fields it changed. |
+| 2.3 | Uninstall it in Steam. Add the second library, then install again from Hydra. | A menu lists both libraries with their free space. The game goes where you picked, with all its files (none are taken as already there). |
 | 2.4 | The same in Big Picture: the game's Download. | One source per library, with its free space. |
 | 2.5 | Install a game you don't own (a paid game's page). | A toast saying the account doesn't own it; nothing is written. |
 

@@ -1,8 +1,12 @@
 //! `steamapps/appmanifest_<id>.acf`, the file that makes the Steam client
-//! treat a folder in `steamapps/common` as an installed game: written with
-//! the fields Steam itself writes for a finished install (`StateFlags` 4,
-//! the build, the installed depots and their manifests), so Steam neither
-//! downloads the game again nor shows it as needing an update.
+//! treat a folder in `steamapps/common` as an installed game. Hydra writes
+//! only what it knows and Steam needs from it: the app, its folder, "fully
+//! installed" (`StateFlags` 4), the build, the installed depots and their
+//! manifests, the language and branch, so Steam neither downloads the game
+//! again nor shows it as needing an update. Everything else in the file is
+//! Steam's: kept as Steam wrote it when the file is replaced, and filled in
+//! by Steam itself (it tolerates missing keys and rewrites the file in its
+//! own layout when it next touches the game).
 //!
 //! A Windows game installed on Linux also gets the Proton platform override
 //! Steam writes for it.
@@ -97,6 +101,33 @@ impl Writer {
     }
 }
 
+/// The top-level fields Hydra writes itself.
+const OWN_FIELDS: [&str; 9] = [
+    "appid",
+    "universe",
+    "name",
+    "StateFlags",
+    "installdir",
+    "LastUpdated",
+    "SizeOnDisk",
+    "buildid",
+    "LastOwner",
+];
+
+/// The Steam client's fields about a download or update in progress: left
+/// out (the install is finished), so Steam sees no download half done.
+const PROGRESS_FIELDS: [&str; 9] = [
+    "StagingSize",
+    "UpdateResult",
+    "BytesToDownload",
+    "BytesDownloaded",
+    "BytesToStage",
+    "BytesStaged",
+    "TargetBuildID",
+    "FullValidateAfterNextUpdate",
+    "StagingFolder",
+];
+
 /// The Steam client's sections an update keeps whole (the redistributables
 /// it installs from other apps).
 const KEPT_SECTIONS: [&str; 1] = ["SharedDepots"];
@@ -165,14 +196,10 @@ impl AppManifest {
     }
 
     /// [`AppManifest::to_vdf`] replacing `old` (the manifest there now):
-    /// the Steam client's own settings in it (`LastPlayed`, the auto-update
-    /// settings, [`KEPT_SECTIONS`], the other config keys) carry over.
+    /// the Steam client's own fields in it (`LastPlayed`, the auto-update
+    /// settings, ... but not [`PROGRESS_FIELDS`]), [`KEPT_SECTIONS`] and
+    /// the other config keys carry over.
     pub fn to_vdf_over(&self, old: Option<&KeyValue>) -> String {
-        let kept = |key: &str, default: &str| -> String {
-            old.and_then(|old| child(old, key))
-                .and_then(scalar)
-                .unwrap_or_else(|| default.to_string())
-        };
         let mut w = Writer {
             out: String::new(),
             depth: 0,
@@ -184,31 +211,27 @@ impl AppManifest {
         w.field("StateFlags", STATE_FULLY_INSTALLED);
         w.field("installdir", &self.install_dir);
         w.field("LastUpdated", self.last_updated);
-        w.field("LastPlayed", kept("LastPlayed", "0"));
         w.field("SizeOnDisk", self.size_on_disk);
-        w.field("StagingSize", 0);
         w.field("buildid", self.build_id);
-        match self.last_owner {
-            Some(owner) => w.field("LastOwner", owner),
-            None => {
-                if let Some(owner) = old.and_then(|o| child(o, "LastOwner")).and_then(scalar) {
-                    w.field("LastOwner", owner);
+        if let Some(owner) = self.last_owner {
+            w.field("LastOwner", owner);
+        }
+        // the Steam client's own fields, as it last wrote them (its download
+        // counters, the user's settings); Steam fills in any it misses
+        if let Some(KvValue::Children(fields)) = old.map(|old| &old.value) {
+            for field in fields.values() {
+                let own = OWN_FIELDS.iter().any(|own| own.eq_ignore_ascii_case(&field.key))
+                    // the owner Steam knew, when Hydra doesn't know it
+                    && !(self.last_owner.is_none() && field.key.eq_ignore_ascii_case("LastOwner"));
+                let section = matches!(field.value, KvValue::Children(_));
+                let progress = PROGRESS_FIELDS
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&field.key));
+                if !own && !section && !progress {
+                    w.tree(field);
                 }
             }
         }
-        w.field("DownloadType", 1);
-        w.field("UpdateResult", 0);
-        w.field("BytesToDownload", 0);
-        w.field("BytesDownloaded", 0);
-        w.field("BytesToStage", 0);
-        w.field("BytesStaged", 0);
-        w.field("TargetBuildID", 0);
-        w.field("AutoUpdateBehavior", kept("AutoUpdateBehavior", "0"));
-        w.field(
-            "AllowOtherDownloadsWhileRunning",
-            kept("AllowOtherDownloadsWhileRunning", "0"),
-        );
-        w.field("ScheduledAutoUpdate", kept("ScheduledAutoUpdate", "0"));
         w.open("InstalledDepots");
         for depot in &self.depots {
             w.open(&depot.depot.to_string());
@@ -417,6 +440,15 @@ mod tests {
         assert_eq!(dlc.get("dlcappid").and_then(|v| v.as_str()), Some("999"));
         assert!(!text.contains("platform_override"));
         assert!(!text.contains("BetaKey"));
+        // nothing of Steam's own made up
+        for steams in [
+            "BytesToDownload",
+            "TargetBuildID",
+            "AutoUpdateBehavior",
+            "LastPlayed",
+        ] {
+            assert!(!text.contains(steams), "{steams}");
+        }
     }
 
     #[test]
@@ -468,7 +500,7 @@ mod tests {
         let library =
             std::env::temp_dir().join(format!("hydra-steam-acf-keep-{}", std::process::id()));
         std::fs::create_dir_all(library.join("steamapps")).unwrap();
-        let steam = "\"AppState\"\n{\n\t\"appid\"\t\t\"620\"\n\t\"LastPlayed\"\t\t\"1699999999\"\n\t\"LastOwner\"\t\t\"1\"\n\t\"AutoUpdateBehavior\"\t\t\"1\"\n\t\"AllowOtherDownloadsWhileRunning\"\t\t\"2\"\n\t\"InstalledDepots\"\n\t{\n\t\t\"621\"\n\t\t{\n\t\t\t\"manifest\"\t\t\"1\"\n\t\t}\n\t}\n\t\"SharedDepots\"\n\t{\n\t\t\"228988\"\t\t\"228980\"\n\t}\n\t\"UserConfig\"\n\t{\n\t\t\"language\"\t\t\"german\"\n\t\t\"DisabledDLC\"\t\t\"999\"\n\t}\n\t\"MountedConfig\"\n\t{\n\t\t\"language\"\t\t\"german\"\n\t\t\"BetaKey\"\t\t\"old\"\n\t}\n}\n";
+        let steam = "\"AppState\"\n{\n\t\"appid\"\t\t\"620\"\n\t\"LastPlayed\"\t\t\"1699999999\"\n\t\"LastOwner\"\t\t\"1\"\n\t\"AutoUpdateBehavior\"\t\t\"1\"\n\t\"AllowOtherDownloadsWhileRunning\"\t\t\"2\"\n\t\"BytesToDownload\"\t\t\"500\"\n\t\"TargetBuildID\"\t\t\"9\"\n\t\"SomeNewSteamField\"\t\t\"x\"\n\t\"InstalledDepots\"\n\t{\n\t\t\"621\"\n\t\t{\n\t\t\t\"manifest\"\t\t\"1\"\n\t\t}\n\t}\n\t\"SharedDepots\"\n\t{\n\t\t\"228988\"\t\t\"228980\"\n\t}\n\t\"UserConfig\"\n\t{\n\t\t\"language\"\t\t\"german\"\n\t\t\"DisabledDLC\"\t\t\"999\"\n\t}\n\t\"MountedConfig\"\n\t{\n\t\t\"language\"\t\t\"german\"\n\t\t\"BetaKey\"\t\t\"old\"\n\t}\n}\n";
         std::fs::write(path(&library, 620), steam).unwrap();
         assert_eq!(
             installed_manifests(&library, 620),
@@ -484,6 +516,12 @@ mod tests {
             Some("2")
         );
         assert_eq!(field("LastOwner").as_deref(), Some("76561197960287930"));
+        assert_eq!(field("SomeNewSteamField").as_deref(), Some("x"));
+        assert!(field("BytesToDownload").is_none(), "no download half done");
+        assert!(field("TargetBuildID").is_none());
+        assert_eq!(field("appid").as_deref(), Some("620"), "once");
+        let text = std::fs::read_to_string(path(&library, 620)).unwrap();
+        assert_eq!(text.matches("\"LastOwner\"").count(), 1);
         let shared = child(&kv, "SharedDepots").unwrap();
         assert_eq!(
             child(shared, "228988").and_then(scalar).as_deref(),
