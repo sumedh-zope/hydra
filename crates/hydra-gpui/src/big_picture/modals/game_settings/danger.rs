@@ -300,6 +300,59 @@ impl DangerState {
                         )
                         .into_any_element(),
                     );
+                    // Update and repair, with Hydra's own Steam client: a
+                    // Steam game Hydra or Steam installed
+                    let steam_app = match &target {
+                        Some(Target::Steam(app_id, _)) => Some(app_id.clone()),
+                        Some(Target::Hydra(shop, app_id, _)) if shop == "steam" => {
+                            Some(app_id.clone())
+                        }
+                        _ => None,
+                    }
+                    .filter(|_| crate::services::steam_downloads::available() && !downloading);
+                    if let Some(app_id) = steam_app {
+                        flow.advance(16.);
+                        let repair = Button::new(
+                            "game-danger-zone-steam-verify",
+                            crate::big_picture::components::exact(&tr(
+                                "settings.steam_room_verify",
+                            )),
+                        )
+                        .variant(Variant::Secondary)
+                        .on_click(Handler::new(move |_, cx| {
+                            match crate::services::steam_downloads::queue_verify(&app_id) {
+                                Ok(()) => toast::show_success(
+                                    tr("settings.steam_room_verify_started"),
+                                    ToastOptions::default(),
+                                    cx,
+                                ),
+                                Err(code) => {
+                                    log::warn!("[steam] verify of {app_id} unavailable: {code}");
+                                    toast::show_error(
+                                        tr(&format!(
+                                            "settings.{}",
+                                            crate::services::steam_room::error_key(code)
+                                        )),
+                                        ToastOptions::default(),
+                                        cx,
+                                    );
+                                }
+                            }
+                        }))
+                        .render(window);
+                        sections.push(
+                            settings_section(
+                                tr("settings.steam_room_verify_label"),
+                                tr("settings.steam_room_verify_description"),
+                                width,
+                                &mut flow,
+                                44.,
+                                div().flex().flex_col().w_full().child(repair),
+                                window,
+                            )
+                            .into_any_element(),
+                        );
+                    }
                     flow.advance(16.);
                     let (section_title, description) = match &target {
                         Some(Target::Steam(_, steam_title)) => (

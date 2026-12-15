@@ -742,7 +742,7 @@ pub fn install_with_choice(
 /// against Steam's latest build and what's missing, changed or out of date
 /// downloads, through the queue.
 pub fn verify(app_id: &str, cx: &mut gpui::App) {
-    match queue(app_id, true, None) {
+    match queue_verify(app_id) {
         Ok(()) => crate::components::toast::success(
             crate::app::tr("settings.steam_room_verify_started"),
             cx,
@@ -755,6 +755,12 @@ pub fn verify(app_id: &str, cx: &mut gpui::App) {
             );
         }
     }
+}
+
+/// Queues the "Update and repair" of `app_id`. Err(code), for the caller's
+/// own toast (Big Picture shows its own).
+pub fn queue_verify(app_id: &str) -> Result<(), &'static str> {
+    queue(app_id, true, None)
 }
 
 /// Blocking: uninstalls the app from the library that has it, as the Steam
