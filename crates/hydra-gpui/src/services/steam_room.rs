@@ -177,6 +177,8 @@ pub fn error_key(code: &str) -> &'static str {
         "steam-rate-limited" => "steam_room_error_rate_limited",
         "steam-denied" => "steam_room_error_denied",
         "steam-disk-full" => "steam_room_error_disk_full",
+        "steam-branch-locked" => "steam_room_error_branch_locked",
+        "steam-wrong-branch-password" => "steam_room_error_wrong_branch_password",
         "steam-invalid-download" => "steam_room_error_invalid_download",
         "game-running" => "steam_room_error_game_running",
         _ => "steam_room_error_unavailable",
@@ -222,6 +224,8 @@ mod tests {
             "steam-rate-limited",
             "steam-denied",
             "steam-disk-full",
+            "steam-branch-locked",
+            "steam-wrong-branch-password",
             "steam-invalid-download",
             "game-running",
             "something-new",
@@ -236,6 +240,7 @@ mod tests {
             include_str!("steam_downloads.rs"),
             include_str!("../game/option_actions.rs"),
             include_str!("../game/options.rs"),
+            include_str!("../game/steam_branch.rs"),
             include_str!("../big_picture/modals/download_game/source_list.rs"),
         ] {
             keys.extend(source.split('"').filter(|part| {

@@ -18,6 +18,7 @@ before (`steam://install`, `steam://uninstall`, the OpenID sign-in).
 | Library sync | Reads go through the signed-in session first (when it's the linked account), the browser session after a failure. |
 | Install on Steam | The install joins the download queue (`Downloader::Steam`, 17): with more than one Steam library a menu (desktop) or one source per library (Big Picture) asks where, with each drive's free space; the files go straight there, then an `appmanifest_<id>.acf` makes the Steam client see the install as its own. Owned DLC with files of their own install with it: the store service (`StoreBrowse.GetItems` with the user's filters) says which DLC the account owns in a few calls, and a DLC the store doesn't know is checked by asking for one of its depot keys. It stops before downloading when the drive can't hold what's left to write, and follows the download speed limit live. A failure shows a toast with the reason; an expired sign-in opens the sign-in window. |
 | Game options › Danger zone › Update and repair (also Big Picture's game settings › Danger Zone) | Every file is checked against Steam's latest build, and what's missing, changed or out of date downloads. |
+| Game options › Danger zone › Steam branch (also Big Picture's Danger Zone) | Which branch (beta) the install is on, and the branches Steam offers to switch to; a switch is an install on that branch through the queue (only the files that differ download) and the appmanifest's `BetaKey` records it, so the Steam client keeps it there. "Enter a beta password…" (desktop) unlocks a private beta: the password goes to Steam once and only the key Steam returns is kept, sealed like the refresh token, so later updates on it need no password. Update, Check files and the update check all stay on the branch the install is on, whoever chose it. |
 | Game hero › Update (desktop and Big Picture) | When Steam has a newer build than the appmanifest records, or the account owns DLC the install lacks (the store alone, no per-depot check) (checked with a short session, at most every 30 minutes per game), Update and Play without updating take Play's place; Updating… while the update runs. |
 | Game options › Remove files | The folder the game's own appmanifest names (a plain folder name inside `steamapps/common` only), then the manifest. |
 | Play (a game in its Steam install) | Steam starts with `-silent` first when it isn't running, and the launch waits until it's up (a minute at most), so only the game appears. |
@@ -110,6 +111,21 @@ as an owned one).
 | 5.3 | Claim a free DLC of the game on the store, then open its page in Hydra (restart Hydra first: the check is kept for 30 minutes). | Update shows, its tooltip says 1 owned DLC to install. Update installs just that DLC's depot. |
 | 5.4 | If you own a DLC that's no longer on the store: install its game. | `info.txt` says DLC unknown to the store were checked by depot key, and the delisted DLC installs. |
 | 5.5 | A family-shared game with DLC (if your family group has one). | Note what installs: whether the store counts the sharer's DLC is unknown. |
+
+### 5b. Branches (betas)
+
+A game with a public beta branch (Team Fortress 2's `prerelease`, many
+early-access games), and if you can, one with a password beta.
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 5b.1 | In the Steam client, set the game to its beta (Properties › Betas) and let it update. Close Steam, open the game in Hydra, Options › Danger zone. | Steam branch says "On <beta>". |
+| 5b.2 | Check files. | The files stay the beta's; the Steam client still shows the beta chosen and no update pending. |
+| 5b.3 | Steam branch › Change › Public. | A toast; the switch downloads only what differs. Then `BetaKey` is gone from the appmanifest and the Steam client shows no beta. |
+| 5b.4 | Change › the beta again. | The beta downloads; `BetaKey` is back under `UserConfig` and `MountedConfig`, and the Steam client shows the beta chosen. |
+| 5b.5 | Change › Enter a beta password…, a wrong password. | "Steam didn't accept that beta password." under the field. |
+| 5b.6 | The right password (a game with one). | "Unlocked <branch>", the menu reopens with it; picking it installs it. Restart Hydra: an Update on that branch works without the password. `steam/<appid>/branch_keys.json` has no readable key when the OS key store is there. |
+| 5b.7 | Big Picture › the game's settings › Danger Zone. | One button per branch, the current one off; pressing another switches (toast). |
 
 ### 6. Play
 

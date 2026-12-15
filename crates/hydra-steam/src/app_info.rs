@@ -58,6 +58,8 @@ pub struct Target {
 pub struct Branch {
     pub build_id: Option<u64>,
     pub password_required: bool,
+    /// What the developer calls it ("Public beta"), when they say.
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -175,6 +177,7 @@ impl AppDetails {
                     Branch {
                         build_id: number_at(branch, "buildid"),
                         password_required: flag_at(branch, "pwdrequired"),
+                        description: text_at(branch, "description").filter(|d| !d.is_empty()),
                     },
                 );
             }

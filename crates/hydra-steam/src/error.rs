@@ -25,6 +25,12 @@ pub enum Error {
     /// Nothing in the app matches this platform, language and branch.
     #[error("app {app} has no depots to install on branch {branch}")]
     NoDepots { app: u32, branch: String },
+    /// The branch needs a password and this game has no saved key for it.
+    #[error("branch {branch} of app {app} needs its password")]
+    BranchLocked { app: u32, branch: String },
+    /// Steam refused the branch password (or the saved key no longer works).
+    #[error("Steam refused the branch password")]
+    WrongBranchPassword,
     #[error("Steam returned no download servers")]
     NoCdnServers,
     /// The Steam client is installing or updating the app itself.
@@ -69,6 +75,8 @@ impl Error {
             Error::NotOwned { .. } => "steam-not-owned",
             Error::NoAppInfo { .. } => "steam-no-app-info",
             Error::NoDepots { .. } => "steam-no-depots",
+            Error::BranchLocked { .. } => "steam-branch-locked",
+            Error::WrongBranchPassword => "steam-wrong-branch-password",
             Error::NoCdnServers => "steam-no-cdn-servers",
             Error::SteamBusy { .. } => "steam-busy",
             Error::Cancelled => "cancelled",
@@ -123,6 +131,10 @@ impl From<steamroom::Error> for Error {
             steamroom::Error::Connection(ConnectionError::ServiceMethodFailed(
                 EResultError::RateLimitExceeded,
             )) => Error::RateLimited,
+            steamroom::Error::Connection(
+                ConnectionError::BranchPasswordRejected { .. }
+                | ConnectionError::PrivateBranchDenied { .. },
+            ) => Error::WrongBranchPassword,
             steamroom::Error::Io(error) => Error::Io(error),
             other => Error::Steam(other.to_string()),
         }

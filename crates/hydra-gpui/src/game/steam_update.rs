@@ -30,9 +30,11 @@ use crate::ui_thread;
 const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 
 /// One app's last check.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Check {
     at: Instant,
+    /// The branch it was for (a branch switch asks again).
+    branch: String,
     /// Steam's current build.
     latest: Option<u64>,
     /// Owned DLC the install lacks.
@@ -90,8 +92,9 @@ fn dev_offer(installed: Option<u64>) -> Option<Option<Offer>> {
         .then(|| Offer::of(installed.or(Some(0)), build, dlc.unwrap_or(0) as usize))
 }
 
-/// Forgets the app's check (its update was queued, or finished).
-fn forget(app_id: u32) {
+/// Forgets the app's check (its update was queued, or finished, or its
+/// branch changes).
+pub(crate) fn forget(app_id: u32) {
     CHECKS.with(|c| c.borrow_mut().remove(&app_id));
 }
 
@@ -163,16 +166,18 @@ fn offer(
     if let Some(offer) = dev_offer(installed) {
         return offer;
     }
-    let known = CHECKS.with(|c| c.borrow().get(&app_id).copied());
+    // the branch the install is on (a beta the Steam client chose stays)
+    let branch = hydra_steam::appmanifest::read_branch(&library, app_id);
+    let known = CHECKS.with(|c| c.borrow().get(&app_id).cloned());
     match known {
-        Some(Some(check)) if check.at.elapsed() < CHECK_EVERY => {
+        Some(Some(check)) if check.at.elapsed() < CHECK_EVERY && check.branch == branch => {
             // against the appmanifest now (an update may have finished
             // elsewhere since)
             Offer::of(installed, check.latest, check.new_dlc)
         }
         Some(None) => None,
         _ => {
-            check(app_id, library, installed, redraw);
+            check(app_id, library, branch, installed, redraw);
             None
         }
     }
@@ -181,6 +186,7 @@ fn offer(
 fn check(
     app_id: u32,
     library: std::path::PathBuf,
+    branch: String,
     installed: Option<u64>,
     redraw: impl FnOnce(&mut gpui::App) + Send + 'static,
 ) {
@@ -188,11 +194,12 @@ fn check(
         return;
     };
     CHECKS.with(|c| c.borrow_mut().insert(app_id, None));
+    let branch_asked = branch.clone();
     ui_thread::spawn(
         "steam-update-check",
         move || {
             hydra_steam::shared::with_shared(&account, |session| {
-                session.check_update(&library, app_id, "public")
+                session.check_update(&library, app_id, &branch_asked)
             })
         },
         move |result, cx| {
@@ -211,6 +218,7 @@ fn check(
                     app_id,
                     Some(Check {
                         at: Instant::now(),
+                        branch,
                         latest,
                         new_dlc,
                     }),

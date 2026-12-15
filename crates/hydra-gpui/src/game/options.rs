@@ -1518,11 +1518,55 @@ impl GamePage {
                             warning_button(
                                 "options-steam-verify",
                                 tr("settings.steam_room_verify"),
-                                move |_, _, cx| {
-                                    crate::services::steam_downloads::verify(&app_id, cx)
+                                {
+                                    let app_id = app_id.clone();
+                                    move |_, _, cx| {
+                                        crate::services::steam_downloads::verify(&app_id, cx)
+                                    }
                                 },
                             ),
                         ));
+                        // the branch (beta), once it is in a Steam library
+                        if let Some(app) = app_id.parse::<u32>().ok().filter(|app| {
+                            crate::services::steam_downloads::library_of(*app).is_some()
+                        }) {
+                            let on = super::steam_branch::current(app);
+                            let anchor: super::download_flow::BoundsCell = Default::default();
+                            rows.push(danger_row(
+                                tr("settings.steam_room_branch_label"),
+                                tr_with(
+                                    "settings.steam_room_branch_description",
+                                    &[(
+                                        "branch",
+                                        super::steam_branch::label(&on, None).to_string().into(),
+                                    )],
+                                ),
+                                o.deleting,
+                                warning_button(
+                                    "options-steam-branch",
+                                    tr("settings.steam_room_branch_change"),
+                                    {
+                                        let anchor = anchor.clone();
+                                        move |_, _, cx| {
+                                            super::steam_branch::choose(
+                                                app_id.clone(),
+                                                anchor.get(),
+                                                cx,
+                                            )
+                                        }
+                                    },
+                                )
+                                .relative()
+                                .child(
+                                    gpui::canvas(
+                                        move |b, _, _| anchor.set(Some(b)),
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                ),
+                            ));
+                        }
                     }
                     rows.push(danger_row(
                         tr("game_details.danger_files_label"),

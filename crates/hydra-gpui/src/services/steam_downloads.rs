@@ -205,6 +205,12 @@ impl ExternalTransfers for Transfers {
             let cancel = cancel.clone();
             let outcome = outcome.clone();
             let request = request.clone();
+            log::info!(
+                "[steam] dry run: would install {} on branch {} (verify: {})",
+                request.app_id,
+                request.branch,
+                request.verify
+            );
             // HYDRA_STEAM_DRY_RUN_FAIL=<code>: the made-up install fails
             // with that code 5 seconds in
             let fail = std::env::var("HYDRA_STEAM_DRY_RUN_FAIL").ok();
@@ -498,7 +504,14 @@ pub fn default_library() -> Option<PathBuf> {
 
 /// A new queue record for installing `app_id` into `library`.
 /// `update`: the game is installed there already (an update or repair).
-pub fn new_record(app_id: u32, library: &Path, verify: bool, update: bool) -> Download {
+/// `branch`: the Steam branch to install ("public", or a beta).
+pub fn new_record(
+    app_id: u32,
+    library: &Path,
+    verify: bool,
+    update: bool,
+    branch: &str,
+) -> Download {
     let common = library.join("steamapps").join("common");
     let record = json!({
         "shop": "steam",
@@ -520,7 +533,7 @@ pub fn new_record(app_id: u32, library: &Path, verify: bool, update: bool) -> Do
         "steam": {
             "appId": app_id,
             "library": library.to_string_lossy(),
-            "branch": "public",
+            "branch": branch,
             "language": "english",
             "verify": verify,
             "update": update,
@@ -633,16 +646,28 @@ pub fn cached_install_choices(app_id: &str) -> Option<Vec<Library>> {
 
 /// Queues an install of `app_id`: into the library that already has it
 /// (an update, or with `verify` a repair), else `into`, else the default.
-fn queue(app_id: &str, verify: bool, into: Option<PathBuf>) -> Result<(), &'static str> {
+/// On `branch`, else on the branch the install is on already (the beta the
+/// Steam client or an earlier switch chose), else `public`.
+fn queue(
+    app_id: &str,
+    verify: bool,
+    into: Option<PathBuf>,
+    branch: Option<&str>,
+) -> Result<(), &'static str> {
     let app_id: u32 = app_id.parse().map_err(|_| "steam-invalid-download")?;
     let manager = super::downloads::manager().ok_or("steam-unavailable")?;
     let installed = library_of(app_id);
     let update = installed.is_some();
+    let branch = match (branch, &installed) {
+        (Some(branch), _) => branch.to_ascii_lowercase(),
+        (None, Some(library)) => hydra_steam::appmanifest::read_branch(library, app_id),
+        (None, None) => "public".to_string(),
+    };
     let library = installed
         .or(into)
         .or_else(default_library)
         .ok_or("steam-not-installed")?;
-    let record = new_record(app_id, &library, verify, update);
+    let record = new_record(app_id, &library, verify, update, &branch);
     hydra_downloads::layout::put(&crate::app::db(), &record);
     manager.accept_prepared_external(record);
     Ok(())
@@ -662,7 +687,7 @@ pub fn install_into(app_id: &str, library: Option<PathBuf>, cx: &mut gpui::App) 
         return;
     }
     if available() {
-        match queue(app_id, false, library) {
+        match queue(app_id, false, library, None) {
             Ok(()) => {
                 crate::components::toast::success(
                     crate::app::tr("settings.steam_room_install_started"),
@@ -776,13 +801,23 @@ pub fn update(app_id: &str, cx: &mut gpui::App) {
 /// Queues the update of an installed `app_id` (a newer build, owned DLC
 /// it lacks). Err(code), for the caller's own toast.
 pub fn queue_update(app_id: &str) -> Result<(), &'static str> {
-    queue(app_id, false, None)
+    queue(app_id, false, None, None)
+}
+
+/// Queues the move of an installed `app_id` to Steam `branch`: only the
+/// files that differ download, and the appmanifest records the branch
+/// (`BetaKey`), so the Steam client keeps it there too. Err(code).
+pub fn queue_branch(app_id: &str, branch: &str) -> Result<(), &'static str> {
+    if let Ok(app) = app_id.parse() {
+        crate::game::steam_update::forget(app);
+    }
+    queue(app_id, false, None, Some(branch))
 }
 
 /// Queues the "Update and repair" of `app_id`. Err(code), for the caller's
 /// own toast (Big Picture shows its own).
 pub fn queue_verify(app_id: &str) -> Result<(), &'static str> {
-    queue(app_id, true, None)
+    queue(app_id, true, None, None)
 }
 
 /// Blocking: uninstalls the app from the library that has it, as the Steam
@@ -886,7 +921,7 @@ mod tests {
     #[test]
     fn the_record_follows_the_install() {
         let library = Path::new("/games/steam");
-        let record = new_record(440, library, false, false);
+        let record = new_record(440, library, false, false, "public");
         assert_eq!(record["downloader"], json!(STEAM_DOWNLOADER));
         assert_eq!(record["steam"]["appId"], json!(440));
         assert_eq!(hydra_downloads::layout::id(&record), "steam:440");
@@ -947,7 +982,7 @@ mod tests {
 
     #[test]
     fn a_record_without_an_account_does_not_start() {
-        let record = new_record(440, Path::new("/games/steam"), false, false);
+        let record = new_record(440, Path::new("/games/steam"), false, false, "public");
         assert_eq!(request(&record).unwrap_err(), "steam-sign-in-required");
     }
 }

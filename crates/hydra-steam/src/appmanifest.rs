@@ -192,6 +192,35 @@ pub fn read_field(library: &Path, app_id: u32, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The branch an installed game is on: the `BetaKey` the Steam client (or
+/// Hydra) wrote under `UserConfig` (else `MountedConfig`), lowercase;
+/// `public` when there is none or no manifest.
+pub fn read_branch(library: &Path, app_id: u32) -> String {
+    use steamroom::types::key_value::KvValue;
+    let beta_key = || -> Option<String> {
+        let text = std::fs::read_to_string(path(library, app_id)).ok()?;
+        let kv = steamroom::types::key_value::parse_text_kv(&text).ok()?;
+        let KvValue::Children(sections) = &kv.value else {
+            return None;
+        };
+        ["UserConfig", "MountedConfig"].iter().find_map(|section| {
+            let (_, config) = sections
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(section))?;
+            let KvValue::Children(fields) = &config.value else {
+                return None;
+            };
+            fields
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("BetaKey"))
+                .and_then(|(_, value)| value.as_str())
+                .map(|key| key.trim().to_ascii_lowercase())
+                .filter(|key| !key.is_empty())
+        })
+    };
+    beta_key().unwrap_or_else(|| "public".to_string())
+}
+
 /// The depot ids under an existing manifest's `InstalledDepots`.
 pub fn installed_depots(library: &Path, app_id: u32) -> Vec<u32> {
     let Ok(text) = std::fs::read_to_string(path(library, app_id)) else {
@@ -300,6 +329,25 @@ mod tests {
         );
         assert_eq!(read_state_flags(&library, 620), Some(STATE_FULLY_INSTALLED));
         assert_eq!(read_state_flags(&library, 621), None);
+        std::fs::remove_dir_all(&library).ok();
+    }
+
+    #[test]
+    fn reads_the_branch_back() {
+        let library =
+            std::env::temp_dir().join(format!("hydra-steam-acf-branch-{}", std::process::id()));
+        assert_eq!(read_branch(&library, 620), "public", "no manifest");
+        manifest().write(&library).unwrap();
+        assert_eq!(read_branch(&library, 620), "public", "no BetaKey");
+        let mut beta = manifest();
+        beta.branch = "beta".into();
+        beta.write(&library).unwrap();
+        assert_eq!(read_branch(&library, 620), "beta");
+
+        // the Steam client's own manifest: only MountedConfig has it
+        let steam = "\"AppState\"\n{\n\t\"appid\"\t\t\"620\"\n\t\"UserConfig\"\n\t{\n\t\t\"language\"\t\t\"english\"\n\t}\n\t\"MountedConfig\"\n\t{\n\t\t\"BetaKey\"\t\t\"Prerelease\"\n\t}\n}\n";
+        std::fs::write(path(&library, 620), steam).unwrap();
+        assert_eq!(read_branch(&library, 620), "prerelease");
         std::fs::remove_dir_all(&library).ok();
     }
 }

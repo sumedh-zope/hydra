@@ -5,7 +5,7 @@
 //! own, and signing in again with a refresh token takes about a second.
 //! Requests on one session take turns (see the crate docs).
 
-use steamroom::apps::AccessToken;
+use steamroom::apps::{AccessToken, UnlockedBranch};
 use steamroom::cdn::server::CdnServer;
 use steamroom::client::{LoggedIn, SteamClient};
 use steamroom::depot::{AppId, CellId, DepotId, DepotKey, ManifestId};
@@ -40,6 +40,12 @@ impl Session {
 
     /// The app's product info as a KeyValue tree (its `appinfo` root).
     pub async fn app_info(&self, app: u32) -> Result<KeyValue> {
+        Ok(self.app_info_with_token(app).await?.1)
+    }
+
+    /// [`Session::app_info`] and the access token it was read with (a
+    /// locked branch's depots are asked for with it).
+    pub async fn app_info_with_token(&self, app: u32) -> Result<(AccessToken, KeyValue)> {
         let _turn = self.turn.lock().await;
         let app_id = AppId(app);
         let token = self
@@ -52,13 +58,37 @@ impl Session {
             .unwrap_or(AccessToken { app_id, token: 0 });
         let info = self
             .client
-            .pics_get_product_info(&[token])
+            .pics_get_product_info(std::slice::from_ref(&token))
             .await?
             .into_iter()
             .next()
             .ok_or(Error::NoAppInfo { app })?;
         let data = info.kv_data.ok_or(Error::NoAppInfo { app })?;
-        parse_product_info(&data).ok_or(Error::NoAppInfo { app })
+        let tree = parse_product_info(&data).ok_or(Error::NoAppInfo { app })?;
+        Ok((token, tree))
+    }
+
+    /// The branches a branch password unlocks (none: a wrong password).
+    pub async fn check_branch_password(
+        &self,
+        app: u32,
+        password: &str,
+    ) -> Result<Vec<UnlockedBranch>> {
+        let _turn = self.turn.lock().await;
+        Ok(self
+            .client
+            .check_app_beta_password(AppId(app), password)
+            .await?)
+    }
+
+    /// The depot section of an unlocked branch.
+    pub async fn private_depots(
+        &self,
+        token: &AccessToken,
+        branch: &UnlockedBranch,
+    ) -> Result<KeyValue> {
+        let _turn = self.turn.lock().await;
+        Ok(self.client.private_depots(token, branch).await?)
     }
 
     /// The depot's decryption key. [`Error::NotOwned`] when the account
@@ -170,6 +200,33 @@ impl BlockingSession {
         branch: &str,
     ) -> Result<crate::update::Latest> {
         crate::runtime::block_on(crate::update::check(&self.session, library, app_id, branch))
+    }
+
+    /// The game's branches to offer (see [`crate::branches::offered`]).
+    pub fn branches(
+        &self,
+        app_id: u32,
+        state_dir: &std::path::Path,
+    ) -> Result<Vec<crate::branches::BranchInfo>> {
+        let info = crate::runtime::block_on(self.session.app_info(app_id))?;
+        let details = crate::app_info::AppDetails::parse(app_id, &info);
+        Ok(crate::branches::offered(&details, state_dir))
+    }
+
+    /// Tries a branch password (see [`crate::branches`]): the branches it
+    /// unlocked, their keys saved in `state_dir`.
+    pub fn unlock_branch(
+        &self,
+        app_id: u32,
+        password: &str,
+        state_dir: &std::path::Path,
+    ) -> Result<Vec<String>> {
+        crate::runtime::block_on(crate::branches::unlock(
+            &self.session,
+            app_id,
+            password,
+            state_dir,
+        ))
     }
 
     pub(crate) async fn heartbeat(&self) -> Result<()> {

@@ -10,6 +10,8 @@
 //!   one operation and dropped after it.
 //! - [`app_info`]: a game's product info (depots, branches, install folder)
 //!   and the depots an install takes.
+//! - [`branches`]: a game's branches (betas), and unlocking a locked one
+//!   with its password.
 //! - [`appmanifest`]: the `appmanifest_<id>.acf` that makes the Steam client
 //!   see an install as its own.
 //! - [`install`]: one install or update into a Steam library, with progress
@@ -30,6 +32,7 @@
 pub mod account;
 pub mod app_info;
 pub mod appmanifest;
+pub mod branches;
 pub mod dlc;
 mod error;
 pub mod install;

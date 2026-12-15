@@ -344,7 +344,9 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
     let session = Session::open(&request.account_name, &request.refresh_token).await?;
 
     progress.set_stage(Stage::Preparing);
-    let details = AppDetails::parse(app, &session.app_info(app).await?);
+    // a locked branch's depots come with its saved key (crate::branches)
+    let details =
+        crate::branches::app_details(&session, app, &request.branch, &request.state_dir).await?;
     // where the files go, before any arrives: a cancelled first install can
     // still be removed (it has no appmanifest yet)
     if let Some(name) = install_dir(&request.library, &details).file_name() {

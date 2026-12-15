@@ -233,6 +233,7 @@ fn details(build_id: u64) -> AppDetails {
             Branch {
                 build_id: Some(build_id),
                 password_required: false,
+                description: None,
             },
         )]),
         depots: Vec::new(),
