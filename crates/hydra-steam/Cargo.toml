@@ -23,3 +23,5 @@ log.workspace = true
 [dev-dependencies]
 # the proof-of-concept example draws the sign-in QR code in the terminal
 qrcode = { version = "0.14", default-features = false }
+# the offline install tests serve chunks from a fake CDN
+bytes = "1"

@@ -24,10 +24,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use steamroom::cdn::{CdnClient, CdnServerPool};
+use steamroom::cdn::{CdnClient, CdnServer, CdnServerPool};
 use steamroom::depot::manifest::DepotManifest;
 use steamroom::depot::{DepotId, DepotKey, ManifestId};
-use steamroom_client::download::{CdnChunkFetcher, DepotJob, OldChunkLoc};
+use steamroom::enums::DepotFileFlags;
+use steamroom_client::download::{CdnChunkFetcher, ChunkFetcher, DepotJob, OldChunkLoc};
 use steamroom_client::event::DownloadEvent;
 use steamroom_client::manifest::parse_cdn_manifest;
 
@@ -279,6 +280,15 @@ fn manifest_size(manifest: &DepotManifest) -> u64 {
     manifest.files.iter().map(|f| f.size).sum()
 }
 
+/// The manifest's files, leaving out its folder entries.
+fn file_count(manifest: &DepotManifest) -> u64 {
+    manifest
+        .files
+        .iter()
+        .filter(|f| !DepotFileFlags::from_bits_retain(f.flags).is_directory())
+        .count() as u64
+}
+
 /// Steam's appmanifest flags while the Steam client works on an app: update
 /// started (256), paused (512), running (1024).
 const STEAM_UPDATING: u32 = 256 | 512 | 1024;
@@ -374,32 +384,85 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
     }
     drop(session);
 
+    let sources = CdnSources {
+        servers,
+        auth_tokens,
+        state_dir: request.state_dir.clone(),
+    };
+    let prepared = Prepared { details, os, plans };
+    finish(&request, prepared, &progress, &sources).await
+}
+
+/// What the preparing step found: the app and its depots ready to download.
+struct Prepared {
+    details: AppDetails,
+    os: Os,
+    plans: Vec<Plan>,
+}
+
+/// Where the downloading step gets chunks and old manifests. Steam's CDN and
+/// Hydra's manifest cache in an install; a fake CDN in the tests.
+trait Sources {
+    type Fetcher: ChunkFetcher + 'static;
+    fn fetcher(&self, depot: u32) -> Result<Arc<Self::Fetcher>>;
+    /// The depot's manifest `manifest_id`, file names decrypted, if kept.
+    fn old_manifest(&self, plan: &Plan, manifest_id: u64) -> Option<DepotManifest>;
+}
+
+struct CdnSources {
+    servers: Vec<CdnServer>,
+    auth_tokens: HashMap<u32, Option<String>>,
+    state_dir: PathBuf,
+}
+
+impl Sources for CdnSources {
+    type Fetcher = CdnChunkFetcher;
+
+    fn fetcher(&self, depot: u32) -> Result<Arc<CdnChunkFetcher>> {
+        Ok(Arc::new(CdnChunkFetcher::new(
+            CdnClient::new()?,
+            CdnServerPool::new(self.servers.clone()),
+            self.auth_tokens.get(&depot).cloned().flatten(),
+        )))
+    }
+
+    fn old_manifest(&self, plan: &Plan, manifest_id: u64) -> Option<DepotManifest> {
+        read_cached_manifest(&self.state_dir, plan.depot, manifest_id)
+            .map(|old| decrypted(old, &plan.key))
+    }
+}
+
+/// Downloads the prepared depots and writes the appmanifest.
+async fn finish<S: Sources>(
+    request: &Request,
+    prepared: Prepared,
+    progress: &Arc<Progress>,
+    sources: &S,
+) -> Result<Outcome> {
+    let app = request.app_id;
+    let Prepared { details, os, plans } = prepared;
     progress.set_stage(Stage::Downloading);
     progress.bytes_total.store(
         plans.iter().map(|p| manifest_size(&p.manifest)).sum(),
         Ordering::Relaxed,
     );
     progress.files_total.store(
-        plans.iter().map(|p| p.manifest.files.len() as u64).sum(),
+        plans.iter().map(|p| file_count(&p.manifest)).sum(),
         Ordering::Relaxed,
     );
     let install_dir = install_dir(&request.library, &details);
     std::fs::create_dir_all(&install_dir)?;
     let mut state = InstallState::load(&request.state_dir);
     let mut installed = Vec::with_capacity(plans.len());
+    let (mut bytes_before, mut files_before) = (0, 0);
     for plan in &plans {
         let old = state
             .installed
             .get(&plan.depot)
             .filter(|old| **old != plan.manifest_id)
-            .and_then(|old| read_cached_manifest(&request.state_dir, plan.depot, *old))
-            .map(|old| decrypted(old, &plan.key));
+            .and_then(|old| sources.old_manifest(plan, *old));
         let known = state.installed.contains_key(&plan.depot);
-        let fetcher = CdnChunkFetcher::new(
-            CdnClient::new()?,
-            CdnServerPool::new(servers.clone()),
-            auth_tokens.get(&plan.depot).cloned().flatten(),
-        );
+        let fetcher = sources.fetcher(plan.depot)?;
         let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut job = DepotJob::builder()
             .depot_id(DepotId(plan.depot))
@@ -433,7 +496,7 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
         // the record says "not installed" while files change
         state.installed.remove(&plan.depot);
         state.save(&request.state_dir)?;
-        let result = job.download(&plan.manifest, Arc::new(fetcher)).await;
+        let result = job.download(&plan.manifest, fetcher).await;
         drop(job);
         let _ = watcher.await;
         let stats =
@@ -445,6 +508,12 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
             stats.files_skipped,
             stats.files_removed
         );
+        // steamroom-client sends no event for an empty file it writes, and
+        // reused chunks may not count: a finished depot is complete
+        bytes_before += manifest_size(&plan.manifest);
+        files_before += file_count(&plan.manifest);
+        progress.bytes_done.store(bytes_before, Ordering::Relaxed);
+        progress.files_done.store(files_before, Ordering::Relaxed);
         state.installed.insert(plan.depot, plan.manifest_id);
         state.save(&request.state_dir)?;
         installed.push(InstalledDepot {
@@ -591,3 +660,7 @@ mod tests {
         std::fs::remove_dir_all(&library).ok();
     }
 }
+
+#[cfg(test)]
+#[path = "install_offline_tests.rs"]
+mod offline_tests;
