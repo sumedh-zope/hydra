@@ -1792,6 +1792,7 @@
     "steam_room_verify_label": "Update and repair",
     "steam_room_verify_description": "Checks every file against Steam's latest build, then downloads what's missing, changed or out of date.",
     "steam_room_verify": "Check files",
+    "steam_room_error_already_downloading": "This game is downloading already. Try again once it's done.",
     "steam_room_error_branch_locked": "This beta needs its password. Enter it from the game's Options, Steam branch.",
     "steam_room_error_wrong_branch_password": "Steam didn't accept that beta password.",
     "steam_room_branch_label": "Steam branch",

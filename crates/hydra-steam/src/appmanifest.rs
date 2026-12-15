@@ -7,8 +7,11 @@
 //! A Windows game installed on Linux also gets the Proton platform override
 //! Steam writes for it.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+
+use steamroom::types::key_value::{KeyValue, KvValue};
 
 use crate::app_info::Os;
 
@@ -94,9 +97,82 @@ impl Writer {
     }
 }
 
+/// The Steam client's sections an update keeps whole (the redistributables
+/// it installs from other apps).
+const KEPT_SECTIONS: [&str; 1] = ["SharedDepots"];
+
+/// The config keys Hydra writes itself; the rest of an old `UserConfig` or
+/// `MountedConfig` (`DisabledDLC`, `optionaldlc`, ...) stays.
+const OWN_CONFIG: [&str; 4] = [
+    "language",
+    "BetaKey",
+    "platform_override_dest",
+    "platform_override_source",
+];
+
+/// A child of a KeyValues section, case ignored.
+fn child<'a>(kv: &'a KeyValue, key: &str) -> Option<&'a KeyValue> {
+    match &kv.value {
+        KvValue::Children(children) => children
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, child)| child),
+        _ => None,
+    }
+}
+
+fn scalar(kv: &KeyValue) -> Option<String> {
+    match &kv.value {
+        KvValue::String(s) => Some(s.clone()),
+        KvValue::Int32(n) | KvValue::Color(n) | KvValue::Pointer(n) => Some(n.to_string()),
+        KvValue::UInt64(n) => Some(n.to_string()),
+        KvValue::Int64(n) => Some(n.to_string()),
+        KvValue::Float32(n) => Some(n.to_string()),
+        KvValue::Children(_) => None,
+    }
+}
+
+impl Writer {
+    /// A whole subtree, as it was read.
+    fn tree(&mut self, kv: &KeyValue) {
+        match &kv.value {
+            KvValue::Children(children) => {
+                self.open(&kv.key);
+                for child in children.values() {
+                    self.tree(child);
+                }
+                self.close();
+            }
+            _ => {
+                if let Some(value) = scalar(kv) {
+                    self.field(&kv.key, value);
+                }
+            }
+        }
+    }
+}
+
+/// An existing manifest's `AppState` tree.
+fn read_tree(library: &Path, app_id: u32) -> Option<KeyValue> {
+    let text = std::fs::read_to_string(path(library, app_id)).ok()?;
+    steamroom::types::key_value::parse_text_kv(&text).ok()
+}
+
 impl AppManifest {
     /// The file's text, in Steam's layout (tabs, keys in Steam's order).
     pub fn to_vdf(&self) -> String {
+        self.to_vdf_over(None)
+    }
+
+    /// [`AppManifest::to_vdf`] replacing `old` (the manifest there now):
+    /// the Steam client's own settings in it (`LastPlayed`, the auto-update
+    /// settings, [`KEPT_SECTIONS`], the other config keys) carry over.
+    pub fn to_vdf_over(&self, old: Option<&KeyValue>) -> String {
+        let kept = |key: &str, default: &str| -> String {
+            old.and_then(|old| child(old, key))
+                .and_then(scalar)
+                .unwrap_or_else(|| default.to_string())
+        };
         let mut w = Writer {
             out: String::new(),
             depth: 0,
@@ -108,12 +184,17 @@ impl AppManifest {
         w.field("StateFlags", STATE_FULLY_INSTALLED);
         w.field("installdir", &self.install_dir);
         w.field("LastUpdated", self.last_updated);
-        w.field("LastPlayed", 0);
+        w.field("LastPlayed", kept("LastPlayed", "0"));
         w.field("SizeOnDisk", self.size_on_disk);
         w.field("StagingSize", 0);
         w.field("buildid", self.build_id);
-        if let Some(owner) = self.last_owner {
-            w.field("LastOwner", owner);
+        match self.last_owner {
+            Some(owner) => w.field("LastOwner", owner),
+            None => {
+                if let Some(owner) = old.and_then(|o| child(o, "LastOwner")).and_then(scalar) {
+                    w.field("LastOwner", owner);
+                }
+            }
         }
         w.field("DownloadType", 1);
         w.field("UpdateResult", 0);
@@ -122,9 +203,12 @@ impl AppManifest {
         w.field("BytesToStage", 0);
         w.field("BytesStaged", 0);
         w.field("TargetBuildID", 0);
-        w.field("AutoUpdateBehavior", 0);
-        w.field("AllowOtherDownloadsWhileRunning", 0);
-        w.field("ScheduledAutoUpdate", 0);
+        w.field("AutoUpdateBehavior", kept("AutoUpdateBehavior", "0"));
+        w.field(
+            "AllowOtherDownloadsWhileRunning",
+            kept("AllowOtherDownloadsWhileRunning", "0"),
+        );
+        w.field("ScheduledAutoUpdate", kept("ScheduledAutoUpdate", "0"));
         w.open("InstalledDepots");
         for depot in &self.depots {
             w.open(&depot.depot.to_string());
@@ -136,45 +220,75 @@ impl AppManifest {
             w.close();
         }
         w.close();
-        w.open("UserConfig");
-        w.field("language", &self.language);
-        if self.branch != "public" {
-            w.field("BetaKey", &self.branch);
+        for section in KEPT_SECTIONS {
+            if let Some(tree) = old.and_then(|old| child(old, section)) {
+                w.tree(tree);
+            }
         }
-        if let Some(source) = self.platform_override {
-            w.field("platform_override_dest", "linux");
-            w.field("platform_override_source", source.steam_name());
+        for section in ["UserConfig", "MountedConfig"] {
+            w.open(section);
+            w.field("language", &self.language);
+            if self.branch != "public" {
+                w.field("BetaKey", &self.branch);
+            }
+            if let Some(source) = self.platform_override {
+                w.field("platform_override_dest", "linux");
+                w.field("platform_override_source", source.steam_name());
+            }
+            if let Some(KvValue::Children(fields)) =
+                old.and_then(|old| child(old, section)).map(|s| &s.value)
+            {
+                for field in fields.values() {
+                    if !OWN_CONFIG
+                        .iter()
+                        .any(|own| own.eq_ignore_ascii_case(&field.key))
+                    {
+                        w.tree(field);
+                    }
+                }
+            }
+            w.close();
         }
-        w.close();
-        w.open("MountedConfig");
-        w.field("language", &self.language);
-        if self.branch != "public" {
-            w.field("BetaKey", &self.branch);
-        }
-        if let Some(source) = self.platform_override {
-            w.field("platform_override_dest", "linux");
-            w.field("platform_override_source", source.steam_name());
-        }
-        w.close();
         w.close();
         w.out
     }
 
     /// Writes the manifest into `library`'s `steamapps`, replacing it in one
     /// step (a temporary file, then a rename) so Steam never reads half of it.
+    /// The Steam client's own settings in the manifest it replaces carry
+    /// over ([`AppManifest::to_vdf_over`]).
     pub fn write(&self, library: &Path) -> std::io::Result<PathBuf> {
         let target = path(library, self.app_id);
         let directory = target.parent().expect("steamapps");
         std::fs::create_dir_all(directory)?;
+        let old = read_tree(library, self.app_id);
         let temporary = directory.join(format!(".{}.hydra-tmp", file_name(self.app_id)));
         {
             let mut file = std::fs::File::create(&temporary)?;
-            file.write_all(self.to_vdf().as_bytes())?;
+            file.write_all(self.to_vdf_over(old.as_ref()).as_bytes())?;
             file.sync_all()?;
         }
         std::fs::rename(&temporary, &target)?;
         Ok(target)
     }
+}
+
+/// The depots an existing manifest lists under `InstalledDepots`, with
+/// their manifest ids.
+pub fn installed_manifests(library: &Path, app_id: u32) -> BTreeMap<u32, u64> {
+    let Some(tree) = read_tree(library, app_id) else {
+        return BTreeMap::new();
+    };
+    let Some(KvValue::Children(depots)) = child(&tree, "InstalledDepots").map(|d| &d.value) else {
+        return BTreeMap::new();
+    };
+    depots
+        .iter()
+        .filter_map(|(id, depot)| {
+            let manifest = child(depot, "manifest").and_then(scalar)?;
+            Some((id.parse().ok()?, manifest.trim().parse().ok()?))
+        })
+        .collect()
 }
 
 /// A top-level field of an existing manifest (`installdir`, `buildid`, ...),
@@ -192,33 +306,30 @@ pub fn read_field(library: &Path, app_id: u32, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A key of an installed game's config: under `UserConfig`, else
+/// `MountedConfig` (case ignored), when it has a value.
+pub fn read_config(library: &Path, app_id: u32, key: &str) -> Option<String> {
+    let tree = read_tree(library, app_id)?;
+    ["UserConfig", "MountedConfig"].iter().find_map(|section| {
+        child(child(&tree, section)?, key)
+            .and_then(scalar)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
+}
+
 /// The branch an installed game is on: the `BetaKey` the Steam client (or
-/// Hydra) wrote under `UserConfig` (else `MountedConfig`), lowercase;
-/// `public` when there is none or no manifest.
+/// Hydra) wrote, lowercase; `public` when there is none or no manifest.
 pub fn read_branch(library: &Path, app_id: u32) -> String {
-    use steamroom::types::key_value::KvValue;
-    let beta_key = || -> Option<String> {
-        let text = std::fs::read_to_string(path(library, app_id)).ok()?;
-        let kv = steamroom::types::key_value::parse_text_kv(&text).ok()?;
-        let KvValue::Children(sections) = &kv.value else {
-            return None;
-        };
-        ["UserConfig", "MountedConfig"].iter().find_map(|section| {
-            let (_, config) = sections
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(section))?;
-            let KvValue::Children(fields) = &config.value else {
-                return None;
-            };
-            fields
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("BetaKey"))
-                .and_then(|(_, value)| value.as_str())
-                .map(|key| key.trim().to_ascii_lowercase())
-                .filter(|key| !key.is_empty())
-        })
-    };
-    beta_key().unwrap_or_else(|| "public".to_string())
+    read_config(library, app_id, "BetaKey")
+        .map(|key| key.to_ascii_lowercase())
+        .unwrap_or_else(|| "public".to_string())
+}
+
+/// The language an installed game is in (Steam's name: "english",
+/// "german", ...), when its manifest says.
+pub fn read_language(library: &Path, app_id: u32) -> Option<String> {
+    read_config(library, app_id, "language").map(|l| l.to_ascii_lowercase())
 }
 
 /// The depot ids under an existing manifest's `InstalledDepots`.
@@ -348,6 +459,54 @@ mod tests {
         let steam = "\"AppState\"\n{\n\t\"appid\"\t\t\"620\"\n\t\"UserConfig\"\n\t{\n\t\t\"language\"\t\t\"english\"\n\t}\n\t\"MountedConfig\"\n\t{\n\t\t\"BetaKey\"\t\t\"Prerelease\"\n\t}\n}\n";
         std::fs::write(path(&library, 620), steam).unwrap();
         assert_eq!(read_branch(&library, 620), "prerelease");
+        assert_eq!(read_language(&library, 620).as_deref(), Some("english"));
+        std::fs::remove_dir_all(&library).ok();
+    }
+
+    #[test]
+    fn an_update_keeps_the_steam_clients_own_settings() {
+        let library =
+            std::env::temp_dir().join(format!("hydra-steam-acf-keep-{}", std::process::id()));
+        std::fs::create_dir_all(library.join("steamapps")).unwrap();
+        let steam = "\"AppState\"\n{\n\t\"appid\"\t\t\"620\"\n\t\"LastPlayed\"\t\t\"1699999999\"\n\t\"LastOwner\"\t\t\"1\"\n\t\"AutoUpdateBehavior\"\t\t\"1\"\n\t\"AllowOtherDownloadsWhileRunning\"\t\t\"2\"\n\t\"InstalledDepots\"\n\t{\n\t\t\"621\"\n\t\t{\n\t\t\t\"manifest\"\t\t\"1\"\n\t\t}\n\t}\n\t\"SharedDepots\"\n\t{\n\t\t\"228988\"\t\t\"228980\"\n\t}\n\t\"UserConfig\"\n\t{\n\t\t\"language\"\t\t\"german\"\n\t\t\"DisabledDLC\"\t\t\"999\"\n\t}\n\t\"MountedConfig\"\n\t{\n\t\t\"language\"\t\t\"german\"\n\t\t\"BetaKey\"\t\t\"old\"\n\t}\n}\n";
+        std::fs::write(path(&library, 620), steam).unwrap();
+        assert_eq!(
+            installed_manifests(&library, 620),
+            BTreeMap::from([(621, 1)])
+        );
+        manifest().write(&library).unwrap();
+        let kv = read_tree(&library, 620).unwrap();
+        let field = |key: &str| child(&kv, key).and_then(scalar);
+        assert_eq!(field("LastPlayed").as_deref(), Some("1699999999"));
+        assert_eq!(field("AutoUpdateBehavior").as_deref(), Some("1"));
+        assert_eq!(
+            field("AllowOtherDownloadsWhileRunning").as_deref(),
+            Some("2")
+        );
+        assert_eq!(field("LastOwner").as_deref(), Some("76561197960287930"));
+        let shared = child(&kv, "SharedDepots").unwrap();
+        assert_eq!(
+            child(shared, "228988").and_then(scalar).as_deref(),
+            Some("228980")
+        );
+        let user = child(&kv, "UserConfig").unwrap();
+        assert_eq!(
+            child(user, "DisabledDLC").and_then(scalar).as_deref(),
+            Some("999")
+        );
+        assert_eq!(
+            child(user, "language").and_then(scalar).as_deref(),
+            Some("english")
+        );
+        let mounted = child(&kv, "MountedConfig").unwrap();
+        assert!(
+            child(mounted, "BetaKey").is_none(),
+            "Hydra's branch replaces Steam's"
+        );
+        assert_eq!(
+            installed_manifests(&library, 620),
+            BTreeMap::from([(621, 1111), (626, 6666)])
+        );
         std::fs::remove_dir_all(&library).ok();
     }
 }

@@ -219,6 +219,37 @@ impl InstallState {
         InstallState { installed }
     }
 
+    /// Drops what the record says that the disk no longer backs, so those
+    /// depots are checked file by file instead of skipped or patched over
+    /// files that aren't there (the game removed or moved outside Hydra):
+    /// - no install folder, or an empty one: nothing is installed;
+    /// - an appmanifest for another folder: nothing is installed here;
+    /// - an appmanifest: only the depots it lists at the same manifest;
+    /// - no appmanifest but files: a first install that stopped part way,
+    ///   kept as recorded so it resumes.
+    fn keep_what_is_on_disk(&mut self, library: &Path, app: u32, install_dir: &Path) {
+        let has_files = std::fs::read_dir(install_dir)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+        if !has_files {
+            self.installed.clear();
+            return;
+        }
+        if !appmanifest::path(library, app).exists() {
+            return;
+        }
+        let folder = install_dir.file_name().map(|n| n.to_string_lossy());
+        let same_folder = appmanifest::read_field(library, app, "installdir")
+            .is_some_and(|dir| Some(dir.as_str()) == folder.as_deref());
+        if !same_folder {
+            self.installed.clear();
+            return;
+        }
+        let listed = appmanifest::installed_manifests(library, app);
+        self.installed
+            .retain(|depot, manifest| listed.get(depot) == Some(manifest));
+    }
+
     fn save(&self, state_dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(state_dir)?;
         let installed: serde_json::Map<String, serde_json::Value> = self
@@ -501,6 +532,8 @@ async fn finish<S: Sources>(
         Ordering::Relaxed,
     );
     let install_dir = install_dir(&request.library, &details);
+    let mut state = InstallState::load(&request.state_dir);
+    state.keep_what_is_on_disk(&request.library, app, &install_dir);
     std::fs::create_dir_all(&install_dir)?;
     let needed = space_needed(&install_dir, &plans);
     if let Some(free) = sources.free_space(&install_dir)
@@ -508,7 +541,6 @@ async fn finish<S: Sources>(
     {
         return Err(Error::DiskFull { needed, free });
     }
-    let mut state = InstallState::load(&request.state_dir);
     let mut installed = Vec::with_capacity(plans.len());
     let (mut bytes_before, mut files_before) = (0, 0);
     for plan in &plans {
@@ -692,6 +724,48 @@ mod tests {
         assert!((snapshot.fraction() - 0.9).abs() < 1e-9);
         progress.set_stage(Stage::Done);
         assert_eq!(progress.snapshot().fraction(), 1.0);
+    }
+
+    #[test]
+    fn the_record_only_keeps_what_the_disk_backs() {
+        let library = temp_dir("backed");
+        let folder = library.join("steamapps").join("common").join("Portal 2");
+        let recorded = || InstallState {
+            installed: BTreeMap::from([(621, 1111), (626, 6666)]),
+        };
+
+        // removed outside Hydra: no folder
+        let mut state = recorded();
+        state.keep_what_is_on_disk(&library, 620, &folder);
+        assert!(state.installed.is_empty());
+
+        // a first install that stopped: files, no appmanifest
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("portal2.exe"), "x").unwrap();
+        let mut state = recorded();
+        state.keep_what_is_on_disk(&library, 620, &folder);
+        assert_eq!(state, recorded());
+
+        // the appmanifest lists one depot at that manifest, one at another
+        std::fs::write(
+            appmanifest::path(&library, 620),
+            "\"AppState\"\n{\n\t\"installdir\"\t\t\"Portal 2\"\n\t\"InstalledDepots\"\n\t{\n\t\t\"621\"\n\t\t{\n\t\t\t\"manifest\"\t\t\"1111\"\n\t\t}\n\t\t\"626\"\n\t\t{\n\t\t\t\"manifest\"\t\t\"5555\"\n\t\t}\n\t}\n}\n",
+        )
+        .unwrap();
+        let mut state = recorded();
+        state.keep_what_is_on_disk(&library, 620, &folder);
+        assert_eq!(state.installed, BTreeMap::from([(621, 1111)]));
+
+        // an appmanifest for another folder
+        std::fs::write(
+            appmanifest::path(&library, 620),
+            "\"AppState\"\n{\n\t\"installdir\"\t\t\"Elsewhere\"\n}\n",
+        )
+        .unwrap();
+        let mut state = recorded();
+        state.keep_what_is_on_disk(&library, 620, &folder);
+        assert!(state.installed.is_empty());
+        std::fs::remove_dir_all(&library).ok();
     }
 
     #[test]

@@ -59,6 +59,10 @@ pub enum Error {
     /// A download failed after steamroom's retries.
     #[error("download failed: {0}")]
     Download(String),
+    /// The connection to Steam dropped or never came up: nothing Steam
+    /// answered, so the request can be sent again on a new session.
+    #[error("the connection to Steam dropped: {0}")]
+    Disconnected(String),
     #[error("Steam: {0}")]
     Steam(String),
     #[error(transparent)]
@@ -66,6 +70,12 @@ pub enum Error {
 }
 
 impl Error {
+    /// Nothing reached Steam or came back: the connection failed, and a
+    /// request is safe to send again on a new session.
+    pub fn is_connection(&self) -> bool {
+        matches!(self, Error::Disconnected(_))
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Error::SignInExpired => "steam-sign-in-expired",
@@ -87,7 +97,7 @@ impl Error {
             Error::RateLimited => "steam-rate-limited",
             Error::QrExpired => "steam-qr-expired",
             Error::Download(_) => "steam-download-failed",
-            Error::Steam(_) => "steam-unavailable",
+            Error::Disconnected(_) | Error::Steam(_) => "steam-unavailable",
             Error::Io(_) => "steam-disk-error",
         }
     }
@@ -135,7 +145,13 @@ impl From<steamroom::Error> for Error {
                 ConnectionError::BranchPasswordRejected { .. }
                 | ConnectionError::PrivateBranchDenied { .. },
             ) => Error::WrongBranchPassword,
-            steamroom::Error::Io(error) => Error::Io(error),
+            steamroom::Error::Connection(
+                error @ (ConnectionError::Disconnected
+                | ConnectionError::Io(_)
+                | ConnectionError::DnsResolutionFailed),
+            ) => Error::Disconnected(error.to_string()),
+            // the socket's, not the disk's
+            steamroom::Error::Io(error) => Error::Disconnected(error.to_string()),
             other => Error::Steam(other.to_string()),
         }
     }
@@ -171,5 +187,22 @@ mod tests {
         let error: Error =
             steamroom::Error::Connection(ConnectionError::DepotAccessDenied(481)).into();
         assert!(matches!(error, Error::NotOwned { depot: 481 }));
+    }
+
+    #[test]
+    fn only_a_dropped_connection_counts_as_one() {
+        let dropped: Error = steamroom::Error::Connection(ConnectionError::Disconnected).into();
+        assert!(dropped.is_connection());
+        assert_eq!(dropped.code(), "steam-unavailable");
+        let socket: Error = steamroom::Error::Io(std::io::Error::other("reset")).into();
+        assert!(socket.is_connection());
+        let refused: Error =
+            steamroom::Error::Connection(ConnectionError::BranchPasswordRejected {
+                app_id: steamroom::depot::AppId(1),
+                result: EResultError::Fail,
+            })
+            .into();
+        assert!(!refused.is_connection());
+        assert!(!Error::Steam("odd reply".into()).is_connection());
     }
 }

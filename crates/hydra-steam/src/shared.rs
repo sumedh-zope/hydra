@@ -112,18 +112,25 @@ pub fn forget() {
     *slot() = None;
 }
 
-/// Blocking: `call` on the shared session; when it fails for a reason
-/// other than Steam's answer (the connection), once more on a fresh one.
+/// Blocking: `call` on the shared session; when the connection failed
+/// (nothing Steam answered: [`crate::Error::is_connection`]), once more on
+/// a fresh one. A call Steam answered, even with an error, isn't sent
+/// twice (a branch password is tried once); an odd answer still drops the
+/// session, for the next call to sign in again.
 pub fn with_shared<T>(
     account: &Account,
     call: impl Fn(&BlockingSession) -> Result<T>,
 ) -> Result<T> {
     let session = shared(account)?;
     match call(&session) {
-        Err(error @ (crate::Error::Steam(_) | crate::Error::Io(_))) => {
+        Err(error) if error.is_connection() => {
             log::info!("[steam] shared session failed ({error}); signing in again");
             forget_session(&session);
             call(&*shared(account)?)
+        }
+        Err(error @ crate::Error::Steam(_)) => {
+            forget_session(&session);
+            Err(error)
         }
         other => other,
     }

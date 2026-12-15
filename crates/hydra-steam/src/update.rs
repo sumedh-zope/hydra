@@ -42,9 +42,8 @@ fn missing(candidates: Vec<(u32, u32)>, installed: &[u32]) -> Vec<(u32, u32)> {
 pub async fn check(session: &Session, library: &Path, app_id: u32, branch: &str) -> Result<Latest> {
     {
         let details = AppDetails::parse(app_id, &session.app_info(app_id).await?);
-        let language = appmanifest::read_field(library, app_id, "language")
-            .filter(|l| !l.is_empty())
-            .unwrap_or_else(|| "english".into());
+        let language =
+            appmanifest::read_language(library, app_id).unwrap_or_else(|| "english".into());
         let target = Target {
             os: details.install_os(),
             arch: "64",

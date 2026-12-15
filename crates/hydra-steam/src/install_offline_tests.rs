@@ -659,3 +659,30 @@ fn an_update_skips_a_depot_already_at_its_manifest() {
         written
     );
 }
+
+#[test]
+fn a_game_removed_outside_hydra_installs_again_in_full() {
+    let library = Library::new("removed");
+    let cdn = Arc::new(FakeCdn::default());
+    let manifest = cdn.manifest(BASE, &base_files());
+    let install = |library: &Library| {
+        run(
+            library,
+            &cdn,
+            1,
+            vec![plan(BASE, 1001, manifest.clone(), None)],
+            false,
+            &Cancel::new(),
+        )
+        .0
+        .unwrap()
+    };
+    install(&library);
+    // the Steam client uninstalls it; Hydra's record stays
+    std::fs::remove_dir_all(library.game()).unwrap();
+    std::fs::remove_file(appmanifest::path(&library.root, APP)).unwrap();
+
+    install(&library);
+    assert_eq!(library.read("portal2.exe"), content(1, 3 * CHUNK + 100));
+    assert_eq!(library.read("readme.txt"), b"thinking with portals");
+}

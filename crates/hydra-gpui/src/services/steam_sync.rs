@@ -378,10 +378,7 @@ impl hydra_core::steam_client_access::ServiceCalls for DeviceSteam {
         let session = self.session()?;
         session.call_service(method, body).map_err(|error| {
             // the connection, not Steam's answer: the next call signs in again
-            if matches!(
-                error,
-                hydra_steam::Error::Steam(_) | hydra_steam::Error::Io(_)
-            ) {
+            if error.is_connection() || matches!(error, hydra_steam::Error::Steam(_)) {
                 hydra_steam::shared::forget_session(&session);
             }
             let status = match error {

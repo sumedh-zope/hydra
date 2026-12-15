@@ -451,7 +451,7 @@ fn record_progress(
     let done = if complete {
         total
     } else {
-        snapshot.bytes_done.min(total.max(snapshot.bytes_done))
+        snapshot.bytes_done.min(total)
     };
     let progress = if complete { 1.0 } else { snapshot.fraction() };
     current.insert(
@@ -461,6 +461,21 @@ fn record_progress(
     current.insert("bytesDownloaded".into(), json!(done));
     current.insert("fileSize".into(), json!(total));
     current.insert("progress".into(), json!(progress));
+    // the folder, once the installer has noted it (a new install's record
+    // starts without one)
+    let no_folder = current
+        .get("folderName")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
+    if outcome.is_none()
+        && no_folder
+        && let Ok((app_id, library)) = target(download)
+        && let Ok(folder) =
+            hydra_steam::uninstall::install_folder(&library, app_id, &state_dir(app_id))
+        && let Some(name) = folder.file_name()
+    {
+        current.insert("folderName".into(), json!(name.to_string_lossy()));
+    }
     if let Some(outcome) = outcome {
         if let Some(name) = outcome.install_dir.file_name() {
             current.insert("folderName".into(), json!(name.to_string_lossy()));
@@ -504,20 +519,26 @@ pub fn default_library() -> Option<PathBuf> {
 
 /// A new queue record for installing `app_id` into `library`.
 /// `update`: the game is installed there already (an update or repair).
-/// `branch`: the Steam branch to install ("public", or a beta).
+/// `branch`, `language`: Steam's names ("public" or a beta; "english", ...).
+/// The folder is the installed game's (an update), else empty until the
+/// installer knows it ([`record_progress`]).
 pub fn new_record(
     app_id: u32,
     library: &Path,
     verify: bool,
     update: bool,
     branch: &str,
+    language: &str,
 ) -> Download {
     let common = library.join("steamapps").join("common");
+    let folder = hydra_steam::appmanifest::read_field(library, app_id, "installdir")
+        .filter(|_| update)
+        .unwrap_or_default();
     let record = json!({
         "shop": "steam",
         "objectId": app_id.to_string(),
         "uri": "",
-        "folderName": app_id.to_string(),
+        "folderName": folder,
         "downloadPath": common.to_string_lossy(),
         "downloader": STEAM_DOWNLOADER,
         "progress": 0,
@@ -534,7 +555,7 @@ pub fn new_record(
             "appId": app_id,
             "library": library.to_string_lossy(),
             "branch": branch,
-            "language": "english",
+            "language": language,
             "verify": verify,
             "update": update,
         },
@@ -646,7 +667,8 @@ pub fn cached_install_choices(app_id: &str) -> Option<Vec<Library>> {
 
 /// Queues an install of `app_id`: into the library that already has it
 /// (an update, or with `verify` a repair), else `into`, else the default.
-/// On `branch`, else on the branch the install is on already (the beta the
+/// Refused while an install of the app is running (`steam-already-
+/// downloading`). On `branch`, else on the branch the install is on already (the beta the
 /// Steam client or an earlier switch chose), else `public`.
 fn queue(
     app_id: &str,
@@ -656,6 +678,11 @@ fn queue(
 ) -> Result<(), &'static str> {
     let app_id: u32 = app_id.parse().map_err(|_| "steam-invalid-download")?;
     let manager = super::downloads::manager().ok_or("steam-unavailable")?;
+    // a new record would replace the one its running install reports into,
+    // and that install would mark it done: this request would never run
+    if manager.active_download_id().as_deref() == Some(format!("steam:{app_id}").as_str()) {
+        return Err("steam-already-downloading");
+    }
     let installed = library_of(app_id);
     let update = installed.is_some();
     let branch = match (branch, &installed) {
@@ -664,10 +691,16 @@ fn queue(
         (None, None) => "public".to_string(),
     };
     let library = installed
+        .clone()
         .or(into)
         .or_else(default_library)
         .ok_or("steam-not-installed")?;
-    let record = new_record(app_id, &library, verify, update, &branch);
+    // the language the install is in (an update keeps the game's)
+    let language = installed
+        .as_deref()
+        .and_then(|library| hydra_steam::appmanifest::read_language(library, app_id))
+        .unwrap_or_else(|| "english".to_string());
+    let record = new_record(app_id, &library, verify, update, &branch, &language);
     hydra_downloads::layout::put(&crate::app::db(), &record);
     manager.accept_prepared_external(record);
     Ok(())
@@ -921,7 +954,7 @@ mod tests {
     #[test]
     fn the_record_follows_the_install() {
         let library = Path::new("/games/steam");
-        let record = new_record(440, library, false, false, "public");
+        let record = new_record(440, library, false, false, "public", "english");
         assert_eq!(record["downloader"], json!(STEAM_DOWNLOADER));
         assert_eq!(record["steam"]["appId"], json!(440));
         assert_eq!(hydra_downloads::layout::id(&record), "steam:440");
@@ -982,7 +1015,14 @@ mod tests {
 
     #[test]
     fn a_record_without_an_account_does_not_start() {
-        let record = new_record(440, Path::new("/games/steam"), false, false, "public");
+        let record = new_record(
+            440,
+            Path::new("/games/steam"),
+            false,
+            false,
+            "public",
+            "english",
+        );
         assert_eq!(request(&record).unwrap_err(), "steam-sign-in-required");
     }
 }
