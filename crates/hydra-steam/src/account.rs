@@ -3,8 +3,8 @@
 //! keeps the token (sealed, in Hydra's safe storage) and never the password.
 //!
 //! Two ways in, both blocking until Steam answers:
-//! - [`QrSignIn`]: show [`QrSignIn::url`] as a QR code; the Steam mobile app
-//!   scans and approves it.
+//! - [`crate::qr::sign_in`]: a QR code the Steam mobile app scans and
+//!   approves.
 //! - [`PasswordSignIn`]: account name and password, then, when Steam asks,
 //!   a Steam Guard code or an approval in the mobile app or by email.
 
@@ -12,7 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use steamroom::auth::GuardType;
 use steamroom_client::login::{
-    AuthTokens, ConfirmationChallenge, CredentialsLoginFlow, LoginBuilder, QrLoginFlow,
+    AuthTokens, ConfirmationChallenge, CredentialsLoginFlow, LoginBuilder,
 };
 
 use crate::runtime::{Cancel, block_on};
@@ -65,33 +65,6 @@ pub fn steam_id_from_token(token: &str) -> Option<u64> {
 
 fn builder() -> LoginBuilder {
     LoginBuilder::new().device_name(DEVICE_NAME)
-}
-
-/// A QR sign-in waiting for the Steam mobile app.
-pub struct QrSignIn {
-    flow: QrLoginFlow,
-}
-
-impl QrSignIn {
-    /// Asks Steam for a QR challenge.
-    pub fn begin() -> Result<Self> {
-        let flow = block_on(builder().with_qr().begin())?;
-        Ok(QrSignIn { flow })
-    }
-
-    /// The URL to draw as the QR code.
-    pub fn url(&self) -> &str {
-        self.flow.challenge_url()
-    }
-
-    /// Blocks until the code is scanned and approved, the challenge expires,
-    /// or `cancel` fires.
-    pub fn wait(self, cancel: &Cancel) -> Result<Account> {
-        block_on(cancel.run(async move {
-            let approved = self.flow.wait_for_scan().await?;
-            Account::from_tokens(approved.tokens().clone(), None)
-        }))
-    }
 }
 
 /// Starts a password sign-in.

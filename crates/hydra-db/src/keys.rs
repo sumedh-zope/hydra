@@ -25,6 +25,9 @@ pub const WEBVIEW2_AUTO_INSTALL: &str = "webview2AutoInstall";
 pub const EMULATORS: &str = "emulators";
 pub const RETROARCH: &str = "retroarch";
 pub const RETROACHIEVEMENTS_EMULATOR_ACCOUNT: &str = "retroachievements-emulator-account";
+/// Hydra's own Steam sign-in on this device (hydra-steam): the account
+/// name and the sealed refresh token.
+pub const STEAM_ROOM_ACCOUNT: &str = "steam-room-account";
 pub const SOCIAL_WINDOWS_SESSION: &str = "social-windows-session";
 pub const SOCIAL_WINDOWS_BOUNDS: &str = "social-windows-bounds";
 pub const PENDING_ACHIEVEMENT_SOUVENIRS: &str = "pending-achievement-souvenirs";

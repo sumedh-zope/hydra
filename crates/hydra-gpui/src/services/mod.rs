@@ -71,6 +71,7 @@ pub mod steam_install_watch;
 pub mod steam_openid;
 #[cfg(target_os = "linux")]
 pub mod steam_page_helper;
+pub mod steam_room;
 pub mod steam_sessions;
 pub mod steam_shortcuts;
 pub mod steam_sync;

@@ -60,6 +60,7 @@ mod sidebar;
 mod souvenir_capture;
 mod souvenir_sync;
 mod startup;
+mod steam_sign_in_window;
 mod theme;
 mod titlebar;
 mod ui_thread;
@@ -445,6 +446,7 @@ fn main() {
             cx.bind_keys(recap_takeover::key_bindings());
             cx.bind_keys(components::feedback_modal::key_bindings());
             cx.bind_keys(retroachievements_window::key_bindings());
+            cx.bind_keys(steam_sign_in_window::key_bindings());
             cx.bind_keys(pages::settings::replacement::key_bindings());
             // Tab / Shift+Tab walk the tab stops
             cx.bind_keys(components::focus::key_bindings());
@@ -624,6 +626,7 @@ fn main() {
             }
             // HYDRA_DEV_RA_WINDOW=<s>: the RetroAchievements window after <s>
             retroachievements_window::dev_hook(cx);
+            steam_sign_in_window::dev_hook(cx);
             // HYDRA_DEV_EPIC_WINDOW=1: the Epic sign-in window on its own
             if std::env::var_os("HYDRA_DEV_EPIC_WINDOW").is_some() {
                 cx.defer(services::epic_auth_window::dev_open);

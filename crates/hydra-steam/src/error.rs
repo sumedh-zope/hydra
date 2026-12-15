@@ -32,6 +32,9 @@ pub enum Error {
     SteamBusy { app: u32 },
     #[error("cancelled")]
     Cancelled,
+    /// The QR code wasn't approved before Steam ended its sessions.
+    #[error("the QR code expired")]
+    QrExpired,
     /// A download failed after steamroom's retries.
     #[error("download failed: {0}")]
     Download(String),
@@ -54,6 +57,7 @@ impl Error {
             Error::NoCdnServers => "steam-no-cdn-servers",
             Error::SteamBusy { .. } => "steam-busy",
             Error::Cancelled => "cancelled",
+            Error::QrExpired => "steam-qr-expired",
             Error::Download(_) => "steam-download-failed",
             Error::Steam(_) => "steam-unavailable",
             Error::Io(_) => "steam-disk-error",

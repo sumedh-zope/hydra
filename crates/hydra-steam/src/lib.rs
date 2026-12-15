@@ -2,8 +2,10 @@
 //! signing in to Steam and installing and updating Steam games straight from
 //! Steam's servers, so the Steam client's window never opens for an install.
 //!
-//! - [`account`]: signing in (QR code, or password with Steam Guard). Hydra
-//!   keeps the refresh token, never the password.
+//! - [`account`], [`qr`]: signing in (QR code, or password with Steam
+//!   Guard). Hydra keeps the refresh token, never the password.
+//! - [`stored`]: the signed-in account as Hydra saves it, its token sealed
+//!   with the OS key store.
 //! - [`session`]: a signed-in connection, opened from a refresh token for
 //!   one operation and dropped after it.
 //! - [`app_info`]: a game's product info (depots, branches, install folder)
@@ -29,8 +31,10 @@ pub mod app_info;
 pub mod appmanifest;
 mod error;
 pub mod install;
+pub mod qr;
 pub mod runtime;
 pub mod session;
+pub mod stored;
 
 pub use error::Error;
 pub use runtime::Cancel;

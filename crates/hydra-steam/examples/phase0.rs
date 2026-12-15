@@ -22,8 +22,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hydra_steam::account::{Account, QrSignIn, steam_id_from_token};
+use hydra_steam::account::{Account, steam_id_from_token};
 use hydra_steam::install::{self, Progress, Request, Stage};
+use hydra_steam::qr::QrEvent;
 use hydra_steam::{Cancel, Error};
 
 struct Args {
@@ -103,16 +104,20 @@ fn save_account(path: &PathBuf, account: &Account) -> std::io::Result<()> {
 }
 
 fn sign_in() -> Result<Account, Error> {
-    let qr = QrSignIn::begin()?;
-    let code = qrcode::QrCode::new(qr.url().as_bytes()).expect("a QR code for the URL");
-    let drawn = code
-        .render::<qrcode::render::unicode::Dense1x2>()
-        .quiet_zone(true)
-        .build();
-    println!("{drawn}");
-    println!("Scan this with the Steam mobile app (Steam Guard tab, scan icon).");
-    println!("Or open: {}", qr.url());
-    qr.wait(&Cancel::new())
+    hydra_steam::qr::sign_in(&Cancel::new(), |event| match event {
+        QrEvent::Code(url) => {
+            let code = qrcode::QrCode::new(url.as_bytes()).expect("a QR code for the URL");
+            let drawn = code
+                .render::<qrcode::render::unicode::Dense1x2>()
+                .quiet_zone(true)
+                .build();
+            println!("{drawn}");
+            println!("Scan this with the Steam mobile app (Steam Guard tab, scan icon).");
+            println!("Steam replaces the code every 30 seconds or so; a new one prints here.");
+            println!("Or open: {url}");
+        }
+        QrEvent::Scanned => println!("Scanned: approve the sign-in in the Steam app."),
+    })
 }
 
 fn megabytes(bytes: u64) -> f64 {
