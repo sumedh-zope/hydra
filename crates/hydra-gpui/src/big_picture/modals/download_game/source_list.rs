@@ -236,24 +236,53 @@ impl DownloadGameModal {
                             })
                     };
                     if let Some(app_id) = steam.clone() {
-                        let select = Handler::new(move |window, cx| {
-                            // install on Steam (a real action: never pressed in tests)
-                            crate::services::steam_downloads::install(&app_id, cx);
-                            update(access, cx, |m| m.close());
-                            let _ = window;
-                        });
-                        items.push(
-                            StoreOption {
-                                focus_id: "download-game-modal-steam-option".into(),
-                                logo: "bi-steam",
-                                title: self.game.title.clone().into(),
-                                label: crate::app::tr("game_details.download_on_steam"),
-                                steal_focus_on_appear: true,
-                                overrides: up_to_sources(true),
-                                on_select: select,
-                            }
-                            .render(),
-                        );
+                        // one option per Steam library when there's a choice
+                        // (Hydra's own Steam client, a game not installed yet)
+                        let targets: Vec<(String, Option<std::path::PathBuf>, gpui::SharedString)> =
+                            match crate::services::steam_downloads::cached_install_choices(&app_id)
+                            {
+                                Some(libraries) => libraries
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(index, library)| {
+                                        (
+                                            format!("download-game-modal-steam-option-{index}"),
+                                            Some(library.path.clone()),
+                                            library.label().into(),
+                                        )
+                                    })
+                                    .collect(),
+                                None => vec![(
+                                    "download-game-modal-steam-option".to_string(),
+                                    None,
+                                    crate::app::tr("game_details.download_on_steam"),
+                                )],
+                            };
+                        for (index, (focus_id, library, label)) in targets.into_iter().enumerate() {
+                            let app_id = app_id.clone();
+                            let select = Handler::new(move |window, cx| {
+                                // install on Steam (a real action: never pressed in tests)
+                                crate::services::steam_downloads::install_into(
+                                    &app_id,
+                                    library.clone(),
+                                    cx,
+                                );
+                                update(access, cx, |m| m.close());
+                                let _ = window;
+                            });
+                            items.push(
+                                StoreOption {
+                                    focus_id,
+                                    logo: "bi-steam",
+                                    title: self.game.title.clone().into(),
+                                    label,
+                                    steal_focus_on_appear: index == 0,
+                                    overrides: up_to_sources(index == 0),
+                                    on_select: select,
+                                }
+                                .render(),
+                            );
+                        }
                     }
                     if let Some(member) = epic.clone() {
                         // the install modal (the option reads "Download on

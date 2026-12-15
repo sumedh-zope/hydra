@@ -140,6 +140,22 @@ pub fn sign_out(cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Steam refused the saved sign-in (expired, revoked, the password
+/// changed): the dead token is forgotten, so the settings card asks to sign
+/// in again and nothing keeps trying it.
+pub fn expire(cx: &mut App) {
+    if mock().is_some() {
+        return;
+    }
+    if let Err(error) = app::db().delete(keys::STEAM_ROOM_ACCOUNT) {
+        log::error!(target: "steam-room", "Couldn't forget the expired Steam sign-in: {error}");
+        return;
+    }
+    log::warn!(target: "steam-room", "The Steam sign-in on this device expired");
+    SIGNED.with(|s| *s.borrow_mut() = Some(None));
+    cx.refresh_windows();
+}
+
 /// The settings key for a sign-in error code from hydra-steam.
 pub fn error_key(code: &str) -> &'static str {
     match code {
@@ -153,6 +169,14 @@ pub fn error_key(code: &str) -> &'static str {
         "steam-unsafe-install-dir" => "steam_room_error_unsafe_folder",
         "steam-disk-error" => "steam_room_error_disk",
         "steam-sign-in-required" => "steam_room_error_sign_in_required",
+        "steam-not-owned" => "steam_room_error_not_owned",
+        "steam-no-app-info" | "steam-no-depots" => "steam_room_error_no_depots",
+        "steam-no-cdn-servers" | "steam-download-failed" => "steam_room_error_download",
+        "steam-rate-limited" => "steam_room_error_rate_limited",
+        "steam-denied" => "steam_room_error_denied",
+        "steam-disk-full" => "steam_room_error_disk_full",
+        "steam-invalid-download" => "steam_room_error_invalid_download",
+        "game-running" => "steam_room_error_game_running",
         _ => "steam_room_error_unavailable",
     }
 }
@@ -190,6 +214,14 @@ mod tests {
             "steam-unsafe-install-dir",
             "steam-disk-error",
             "steam-sign-in-required",
+            "steam-not-owned",
+            "steam-no-depots",
+            "steam-download-failed",
+            "steam-rate-limited",
+            "steam-denied",
+            "steam-disk-full",
+            "steam-invalid-download",
+            "game-running",
             "something-new",
         ]
         .into_iter()
@@ -202,6 +234,7 @@ mod tests {
             include_str!("steam_downloads.rs"),
             include_str!("../game/option_actions.rs"),
             include_str!("../game/options.rs"),
+            include_str!("../big_picture/modals/download_game/source_list.rs"),
         ] {
             keys.extend(source.split('"').filter(|part| {
                 part.trim_start_matches("settings.")

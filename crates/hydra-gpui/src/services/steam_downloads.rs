@@ -191,7 +191,7 @@ impl ExternalTransfers for Transfers {
         is_current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(), String> {
         let id = hydra_downloads::layout::id(download);
-        let request = request(download)?;
+        let request = request(download).inspect_err(|code| report_failure(&id, code))?;
         stop(&id);
         let cancel = Cancel::new();
         let outcome = Arc::new(Mutex::new(None));
@@ -200,11 +200,23 @@ impl ExternalTransfers for Transfers {
             let cancel = cancel.clone();
             let outcome = outcome.clone();
             let request = request.clone();
+            // HYDRA_STEAM_DRY_RUN_FAIL=<code>: the made-up install fails
+            // with that code 5 seconds in
+            let fail = std::env::var("HYDRA_STEAM_DRY_RUN_FAIL").ok();
             let worker = std::thread::Builder::new()
                 .name("steam-install".into())
                 .spawn(move || {
                     while started.elapsed() < DRY_RUN_TIME {
                         if cancel.is_cancelled() {
+                            return;
+                        }
+                        if let Some(code) = fail.as_deref()
+                            && started.elapsed() >= Duration::from_secs(5)
+                        {
+                            if is_current() {
+                                report_failure(&format!("steam:{}", request.app_id), code);
+                                on_failure(code.to_string());
+                            }
                             return;
                         }
                         std::thread::sleep(Duration::from_millis(100));
@@ -251,7 +263,9 @@ impl ExternalTransfers for Transfers {
                                     request.app_id
                                 );
                                 if is_current() {
-                                    on_failure(error.code().to_string());
+                                    let code = error.code();
+                                    report_failure(&format!("steam:{}", request.app_id), code);
+                                    on_failure(code.to_string());
                                 }
                             }
                         },
@@ -350,6 +364,48 @@ fn target(download: &Download) -> Result<(u32, PathBuf), &'static str> {
         .map(PathBuf::from)
         .ok_or("steam-not-installed")?;
     Ok((app_id, library))
+}
+
+/// Any thread: tells the user why the Steam install of `id` failed (a toast
+/// with the reason). An expired sign-in forgets the dead token and opens the
+/// sign-in window, so the install can be resumed once signed in again.
+fn report_failure(id: &str, code: &str) {
+    if code == "cancelled" {
+        return;
+    }
+    let title = crate::app::db()
+        .get_in::<serde_json::Map<String, Value>>(hydra_db::keys::GAMES, id)
+        .and_then(|game| {
+            game.get("title")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let code = code.to_string();
+    crate::ui_thread::invoke(move |cx| show_failure(&title, &code, cx));
+}
+
+/// UI thread: the failure toast (and the sign-in for an expired one).
+pub fn show_failure(title: &str, code: &str, cx: &mut gpui::App) {
+    use crate::app::{tr, tr_with};
+    let heading = if title.is_empty() {
+        tr("settings.steam_room_install_failed")
+    } else {
+        tr_with(
+            "settings.steam_room_install_failed_game",
+            &[("game", title.to_string().into())],
+        )
+    };
+    let reason = tr(&format!("settings.{}", steam_room::error_key(code)));
+    crate::components::toast::error_with(heading, reason, 8000, cx);
+    match code {
+        "steam-sign-in-expired" => {
+            steam_room::expire(cx);
+            crate::steam_sign_in_window::open(cx);
+        }
+        "steam-sign-in-required" => crate::steam_sign_in_window::open(cx),
+        _ => {}
+    }
 }
 
 /// Cancels the install of `id` (if it runs) and waits for its worker.
@@ -474,30 +530,114 @@ pub fn available() -> bool {
     steam_room::enabled_anywhere() && steam_room::signed().is_some()
 }
 
+/// Steam's library folders, then Steam's own folder, each once (the same
+/// folder spelled twice counts once), existing folders only.
+fn library_paths() -> Vec<PathBuf> {
+    let Some(steam) = hydra_core::steam_apps::steam_location() else {
+        return Vec::new();
+    };
+    let mut paths = hydra_core::steam_apps::library_folders(&steam);
+    paths.push(steam);
+    unique_folders(paths)
+}
+
+fn unique_folders(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .filter(|path| seen.insert(std::fs::canonicalize(path).unwrap_or_else(|_| path.clone())))
+        .collect()
+}
+
 /// The Steam library holding the app's appmanifest, if it is installed.
 pub fn library_of(app_id: u32) -> Option<PathBuf> {
-    let steam = hydra_core::steam_apps::steam_location()?;
-    let mut libraries = hydra_core::steam_apps::library_folders(&steam);
-    libraries.push(steam);
-    libraries
+    library_paths()
         .into_iter()
         .find(|library| hydra_steam::appmanifest::path(library, app_id).is_file())
+}
+
+/// A Steam library a new install can go to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Library {
+    pub path: PathBuf,
+    /// Free bytes on its drive (None: unreadable).
+    pub free: Option<u64>,
+}
+
+impl Library {
+    /// "D:\SteamLibrary · 120 GB free"
+    pub fn label(&self) -> String {
+        match self.free {
+            Some(free) => crate::app::tr_with(
+                "settings.steam_room_library_free",
+                &[
+                    ("path", self.path.display().to_string().into()),
+                    ("free", crate::data::format_bytes(free as f64).into()),
+                ],
+            )
+            .to_string(),
+            None => self.path.display().to_string(),
+        }
+    }
+}
+
+/// The libraries to choose from for installing `app_id`, Steam's default
+/// first. None when there's no choice to make: the game is installed
+/// already (it updates in place), or there is one library or none.
+pub fn install_choices(app_id: &str) -> Option<Vec<Library>> {
+    let app: u32 = app_id.parse().ok()?;
+    if !available() || library_of(app).is_some() {
+        return None;
+    }
+    let libraries: Vec<Library> = library_paths()
+        .into_iter()
+        .map(|path| Library {
+            free: fs2::available_space(&path).ok(),
+            path,
+        })
+        .collect();
+    (libraries.len() > 1).then_some(libraries)
+}
+
+thread_local! {
+    static CHOICES: std::cell::RefCell<Option<(String, Instant, Option<Vec<Library>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// UI thread: [`install_choices`] at most every 5 seconds per app, for views
+/// that render it every frame (Big Picture's source list).
+pub fn cached_install_choices(app_id: &str) -> Option<Vec<Library>> {
+    const FRESH: Duration = Duration::from_secs(5);
+    CHOICES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((app, at, choices)) = cache.as_ref()
+            && app == app_id
+            && at.elapsed() < FRESH
+        {
+            return choices.clone();
+        }
+        let choices = install_choices(app_id);
+        *cache = Some((app_id.to_string(), Instant::now(), choices.clone()));
+        choices
+    })
 }
 
 /// UI thread: installs `app_id` through the queue. Err(code) when it can't
 /// (no Steam library); the caller falls back to `steam://install`.
 pub fn install_in_app(app_id: &str) -> Result<(), &'static str> {
-    queue(app_id, false)
+    queue(app_id, false, None)
 }
 
 /// Queues an install of `app_id`: into the library that already has it
-/// (an update, or with `verify` a repair), else the default one.
-fn queue(app_id: &str, verify: bool) -> Result<(), &'static str> {
+/// (an update, or with `verify` a repair), else `into`, else the default.
+fn queue(app_id: &str, verify: bool, into: Option<PathBuf>) -> Result<(), &'static str> {
     let app_id: u32 = app_id.parse().map_err(|_| "steam-invalid-download")?;
     let manager = super::downloads::manager().ok_or("steam-unavailable")?;
     let installed = library_of(app_id);
     let update = installed.is_some();
     let library = installed
+        .or(into)
         .or_else(default_library)
         .ok_or("steam-not-installed")?;
     let record = new_record(app_id, &library, verify, update);
@@ -511,11 +651,16 @@ fn queue(app_id: &str, verify: bool) -> Result<(), &'static str> {
 /// with no Steam library) the Steam client installs it
 /// (`steam://install/<appid>`).
 pub fn install(app_id: &str, cx: &mut gpui::App) {
+    install_into(app_id, None, cx);
+}
+
+/// [`install`] into a chosen library (see [`install_choices`]).
+pub fn install_into(app_id: &str, library: Option<PathBuf>, cx: &mut gpui::App) {
     if app_id.is_empty() || !app_id.chars().all(|c| c.is_ascii_digit()) {
         return;
     }
     if available() {
-        match install_in_app(app_id) {
+        match queue(app_id, false, library) {
             Ok(()) => {
                 crate::components::toast::success(
                     crate::app::tr("settings.steam_room_install_started"),
@@ -530,11 +675,70 @@ pub fn install(app_id: &str, cx: &mut gpui::App) {
     super::steam_install_watch::watch_app_install(app_id);
 }
 
+/// The dropdown's item ids (its ids are static): one per library.
+const LIBRARY_IDS: [&str; 12] = [
+    "steam-library-0",
+    "steam-library-1",
+    "steam-library-2",
+    "steam-library-3",
+    "steam-library-4",
+    "steam-library-5",
+    "steam-library-6",
+    "steam-library-7",
+    "steam-library-8",
+    "steam-library-9",
+    "steam-library-10",
+    "steam-library-11",
+];
+
+/// UI thread: Install on Steam from a button at `anchor`. With more than
+/// one Steam library to choose from, a menu of them (with their free space)
+/// opens there and the install starts on a pick, then `done` runs; else
+/// the install starts now and `done` runs right after the caller's turn.
+pub fn install_with_choice(
+    app_id: &str,
+    anchor: Option<gpui::Bounds<gpui::Pixels>>,
+    done: impl Fn(&mut gpui::App) + 'static,
+    cx: &mut gpui::App,
+) {
+    let (Some(libraries), Some(anchor)) = (install_choices(app_id), anchor) else {
+        install(app_id, cx);
+        // after the caller's own update (it may be the entity `done` updates)
+        cx.defer(move |cx| done(cx));
+        return;
+    };
+    use crate::components::dropdown::{self, Align, Item};
+    let items = libraries
+        .iter()
+        .zip(LIBRARY_IDS)
+        .enumerate()
+        .map(|(index, (library, id))| {
+            Item::new(id, library.label(), "file-directory").checked(index == 0)
+        })
+        .collect();
+    let app_id = app_id.to_string();
+    dropdown::show(
+        items,
+        anchor,
+        Align::Start,
+        move |id, _, cx| {
+            let Some(index) = LIBRARY_IDS.iter().position(|l| *l == id) else {
+                return;
+            };
+            if let Some(library) = libraries.get(index) {
+                install_into(&app_id, Some(library.path.clone()), cx);
+                done(cx);
+            }
+        },
+        cx,
+    );
+}
+
 /// UI thread: the game's "Update and repair": every file is checked
 /// against Steam's latest build and what's missing, changed or out of date
 /// downloads, through the queue.
 pub fn verify(app_id: &str, cx: &mut gpui::App) {
-    match queue(app_id, true) {
+    match queue(app_id, true, None) {
         Ok(()) => crate::components::toast::success(
             crate::app::tr("settings.steam_room_verify_started"),
             cx,
@@ -687,6 +891,24 @@ mod tests {
         assert_eq!(done.download["fileSize"], json!(1200));
         assert_eq!(done.download["bytesDownloaded"], json!(1200));
         assert_eq!(done.progress, 1.0);
+    }
+
+    #[test]
+    fn a_folder_is_offered_once() {
+        let dir = std::env::temp_dir().join(format!("hydra-steam-libs-{}", std::process::id()));
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let paths = unique_folders(vec![
+            a.clone(),
+            b.clone(),
+            a.join("."),
+            dir.join("missing"),
+            b.clone(),
+        ]);
+        assert_eq!(paths, vec![a, b]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
