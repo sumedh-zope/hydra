@@ -92,6 +92,9 @@ pub struct AppDetails {
 pub struct Selected {
     pub depot: u32,
     pub manifest: u64,
+    /// The branch has no manifest of its own for this depot: the manifest
+    /// is the public one (as Steam and DepotDownloader fall back).
+    pub from_public: bool,
 }
 
 fn child<'a>(kv: &'a KeyValue, key: &str) -> Option<&'a KeyValue> {
@@ -274,9 +277,15 @@ impl AppDetails {
             })
             .filter(|depot| depot.dlc_app_id.is_none_or(|dlc| owned_dlc.contains(&dlc)))
             .filter_map(|depot| {
+                // a beta build may leave depots as they are on public
+                let (manifest, from_public) = match depot.manifests.get(&target.branch) {
+                    Some(manifest) => (*manifest, false),
+                    None => (*depot.manifests.get("public")?, true),
+                };
                 Some(Selected {
                     depot: depot.id,
-                    manifest: *depot.manifests.get(&target.branch)?,
+                    manifest,
+                    from_public,
                 })
             })
             .collect();
@@ -466,11 +475,10 @@ mod tests {
     fn the_dlc_depots_are_those_owning_would_add() {
         let dlc = details().dlc_depots(&target(Os::Windows, "english", "public"));
         assert_eq!(dlc, [(626, 999)]);
-        // none on a branch without the DLC's manifest
-        assert!(
-            details()
-                .dlc_depots(&target(Os::Windows, "english", "beta"))
-                .is_empty()
+        // a branch without the DLC's own manifest installs its public one
+        assert_eq!(
+            details().dlc_depots(&target(Os::Windows, "english", "beta")),
+            [(626, 999)]
         );
     }
 
@@ -492,14 +500,22 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_only_takes_depots_with_a_manifest_there() {
+    fn a_branch_takes_public_manifests_for_depots_it_leaves_alone() {
         let selected = details().select(&target(Os::Windows, "english", "beta"), &HashSet::new());
         assert_eq!(
             selected,
-            [Selected {
-                depot: 621,
-                manifest: 1112
-            }]
+            [
+                Selected {
+                    depot: 621,
+                    manifest: 1112,
+                    from_public: false,
+                },
+                Selected {
+                    depot: 622,
+                    manifest: 2222,
+                    from_public: true,
+                },
+            ]
         );
     }
 

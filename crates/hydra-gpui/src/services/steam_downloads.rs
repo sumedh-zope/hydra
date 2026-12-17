@@ -202,7 +202,9 @@ impl ExternalTransfers for Transfers {
     ) -> Result<(), String> {
         let id = hydra_downloads::layout::id(download);
         let request = request(download).inspect_err(|code| report_failure(&id, code))?;
-        stop(&id);
+        // one install at a time: whatever runs (this record's, or another
+        // game's the queue moved on from) stops before this one takes the slot
+        stop_running();
         let cancel = Cancel::new();
         let outcome = Arc::new(Mutex::new(None));
         let (live, worker) = if dry_run() {
@@ -445,6 +447,16 @@ fn stop(id: &str) {
             None
         }
     };
+    cancel_and_join(taken);
+}
+
+/// Cancels whatever install runs and waits for its worker.
+fn stop_running() {
+    let taken = running().take();
+    cancel_and_join(taken);
+}
+
+fn cancel_and_join(taken: Option<Running>) {
     if let Some(mut running) = taken {
         running.cancel.cancel();
         if let Some(worker) = running.worker.take() {
@@ -719,15 +731,52 @@ fn queue(
         .or(into)
         .or_else(default_library)
         .ok_or("steam-not-installed")?;
-    // the language the install is in (an update keeps the game's)
+    // the language the install is in (an update keeps the game's), else
+    // the Steam client's
     let language = installed
         .as_deref()
         .and_then(|library| hydra_steam::appmanifest::read_language(library, app_id))
+        .or_else(steam_client_language)
         .unwrap_or_else(|| "english".to_string());
     let record = new_record(app_id, &library, verify, update, &branch, &language);
     hydra_downloads::layout::put(&crate::app::db(), &record);
     manager.accept_prepared_external(record);
     Ok(())
+}
+
+/// The language set in the Steam client (Settings › Interface), Steam's
+/// name for it ("french", "schinese", ...): the registry's `Language` on
+/// Windows, `registry.vdf` elsewhere.
+fn steam_client_language() -> Option<String> {
+    #[cfg(windows)]
+    let language = {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey("Software\\Valve\\Steam")
+            .and_then(|k| k.get_value::<String, _>("Language"))
+            .ok()
+    };
+    #[cfg(not(windows))]
+    let language = dirs::home_dir()
+        .and_then(|home| std::fs::read_to_string(home.join(".steam").join("registry.vdf")).ok())
+        .and_then(|text| registry_language(&text));
+    language
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+}
+
+/// The `language` key's value (`"french"`) in a `registry.vdf`'s text.
+#[cfg_attr(windows, allow(dead_code))]
+fn registry_language(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let mut quoted = line.split('"').skip(1).step_by(2);
+        quoted
+            .next()
+            .filter(|key| key.eq_ignore_ascii_case("language"))
+            .and(quoted.next())
+            .map(str::to_string)
+    })
 }
 
 /// UI thread: the Install on Steam buttons. With the switch on and an
@@ -959,6 +1008,13 @@ mod tests {
             Stage::Finishing
         );
         assert_eq!(fake_snapshot(DRY_RUN_TIME).stage, Stage::Done);
+    }
+
+    #[test]
+    fn the_steam_language_is_read_from_registry_vdf() {
+        let text = "\"Registry\"\n{\n\t\"HKCU\"\n\t{\n\t\t\"Software\"\n\t\t{\n\t\t\t\"Valve\"\n\t\t\t{\n\t\t\t\t\"Steam\"\n\t\t\t\t{\n\t\t\t\t\t\"language\"\t\t\"french\"\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
+        assert_eq!(registry_language(text).as_deref(), Some("french"));
+        assert_eq!(registry_language("\"Registry\"\n{\n}\n"), None);
     }
 
     #[test]

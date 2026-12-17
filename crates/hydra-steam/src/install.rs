@@ -437,8 +437,14 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
         {
             Some(manifest) => manifest,
             None => {
+                // a public manifest on a beta is asked for as public's
+                let branch = if choice.from_public {
+                    "public"
+                } else {
+                    request.branch.as_str()
+                };
                 let code = session
-                    .manifest_request_code(app, choice.depot, choice.manifest, &request.branch)
+                    .manifest_request_code(app, choice.depot, choice.manifest, branch)
                     .await?;
                 let raw = cdn
                     .download_manifest_pooled(
@@ -470,6 +476,7 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
 
     let sources = CdnSources {
         servers,
+        token_host: first_host,
         auth_tokens,
         state_dir: request.state_dir.clone(),
     };
@@ -500,6 +507,8 @@ trait Sources {
 struct CdnSources {
     /// With their priority classes, in order of preference.
     servers: Vec<(CdnServer, u32)>,
+    /// The host the depots' auth tokens were issued for.
+    token_host: String,
     auth_tokens: HashMap<u32, Option<String>>,
     state_dir: PathBuf,
 }
@@ -511,7 +520,11 @@ impl Sources for CdnSources {
         Ok(Arc::new(AdaptiveFetcher::new(
             CdnClient::new()?,
             self.servers.clone(),
-            self.auth_tokens.get(&depot).cloned().flatten(),
+            self.auth_tokens
+                .get(&depot)
+                .cloned()
+                .flatten()
+                .map(|token| (self.token_host.clone(), token)),
             depot,
         )))
     }

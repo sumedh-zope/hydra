@@ -300,11 +300,14 @@ impl Selector {
 
     /// Server `i` failed: it cools down for `retry_after` (a 429 or 503),
     /// else 2 s doubling to 30 s with each failure in a row, and its speed
-    /// halves so it isn't the first pick when it's back.
+    /// halves so it isn't the first pick when it's back. It leaves the set
+    /// meanwhile: the next of the tier takes its place, and it comes back
+    /// only when there is room, so the set never outgrows the target.
     pub fn failed(&self, i: usize, retry_after: Option<Duration>, now: Instant) {
         let mut guard = self.lock();
         let stat = &mut guard.stats[i];
         stat.failures += 1;
+        stat.active = false;
         let cooldown = retry_after
             .unwrap_or_else(|| Duration::from_secs((2u64 << stat.failures.min(4)).min(30)));
         stat.cooling_until = Some(now + cooldown);
@@ -419,7 +422,9 @@ pub struct AdaptiveFetcher {
     cdn: CdnClient,
     servers: Vec<CdnServer>,
     selector: Selector,
-    cdn_auth_token: Option<String>,
+    /// The CDN auth token and the host it was issued for: Steam's tokens
+    /// are per host, so other servers get none.
+    cdn_auth_token: Option<(String, String)>,
     depot: u32,
     /// When the last share was logged, and each server's bytes then.
     logged: Mutex<(Instant, Vec<u64>)>,
@@ -430,11 +435,11 @@ const LOG_EVERY: Duration = Duration::from_secs(20);
 
 impl AdaptiveFetcher {
     /// `servers` with their priority classes, in order of preference
-    /// ([`rank`]), not empty.
+    /// ([`rank`]), not empty. `cdn_auth_token`: (host, token).
     pub fn new(
         cdn: CdnClient,
         servers: Vec<(CdnServer, u32)>,
-        cdn_auth_token: Option<String>,
+        cdn_auth_token: Option<(String, String)>,
         depot: u32,
     ) -> Self {
         let classes: Vec<u32> = servers.iter().map(|s| s.1).collect();
@@ -545,9 +550,14 @@ impl ChunkFetcher for AdaptiveFetcher {
             tokio::time::sleep(wait).await;
         }
         let started = Instant::now();
+        let token = self
+            .cdn_auth_token
+            .as_ref()
+            .filter(|(host, _)| *host == server.host)
+            .map(|(_, token)| token.as_str());
         match self
             .cdn
-            .download_chunk(server, depot_id, chunk_id, self.cdn_auth_token.as_deref())
+            .download_chunk(server, depot_id, chunk_id, token)
             .await
         {
             Ok(data) => {
@@ -767,6 +777,21 @@ mod tests {
         }
         let later = now + Duration::from_secs(6);
         assert!(picks(&selector, 20, later).contains(&0));
+    }
+
+    #[test]
+    fn a_server_back_from_cooling_does_not_grow_the_set() {
+        let (selector, now) = selector(&[7; 8]);
+        picks(&selector, 8, now);
+        selector.failed(0, Some(Duration::from_secs(5)), now);
+        selector.failed(1, Some(Duration::from_secs(5)), now);
+        // two of the tier stand in while they cool down
+        picks(&selector, 8, now);
+        // back from cooling: the set stays at the target
+        let later = now + Duration::from_secs(6);
+        picks(&selector, 8, later);
+        let active = selector.lock().stats.iter().filter(|s| s.active).count();
+        assert_eq!(active, START_SERVERS);
     }
 
     #[test]

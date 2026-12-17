@@ -65,8 +65,8 @@ thread_local! {
 /// The branch the installed game is on (`public` when it isn't installed in
 /// a Steam library Hydra sees).
 pub(crate) fn current(app_id: u32) -> String {
-    steam_downloads::library_of(app_id)
-        .map(|library| hydra_steam::appmanifest::read_branch(&library, app_id))
+    super::steam_update::installed(app_id)
+        .map(|(_, branch)| branch)
         .unwrap_or_else(|| "public".to_string())
 }
 

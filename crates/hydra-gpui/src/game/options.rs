@@ -1533,9 +1533,11 @@ impl GamePage {
                             ),
                         ));
                         // the branch (beta), once it is in a Steam library
-                        if let Some(app) = app_id.parse::<u32>().ok().filter(|app| {
-                            crate::services::steam_downloads::library_of(*app).is_some()
-                        }) {
+                        if let Some(app) = app_id
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|app| super::steam_update::installed(*app).is_some())
+                        {
                             let on = super::steam_branch::current(app);
                             let anchor: super::download_flow::BoundsCell = Default::default();
                             rows.push(danger_row(

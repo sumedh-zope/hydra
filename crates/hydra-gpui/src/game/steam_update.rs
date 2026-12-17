@@ -22,6 +22,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled};
@@ -35,6 +36,10 @@ use crate::ui_thread;
 
 /// How long a check's answer stands.
 const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// How long a failed check stands before the next try (the network or the
+/// session may be back).
+const RETRY_FAILED: Duration = Duration::from_secs(60);
 
 /// How long a read of an appmanifest stands without a change the watcher
 /// saw (a folder it doesn't watch).
@@ -65,6 +70,8 @@ struct LocalRead {
 #[derive(Clone)]
 struct Check {
     at: Instant,
+    /// How long it stands: [`CHECK_EVERY`], [`RETRY_FAILED`] after an error.
+    stands: Duration,
     /// The branch it was for (a branch switch asks again).
     branch: String,
     /// Steam's current build.
@@ -113,8 +120,44 @@ impl Offer {
 thread_local! {
     /// Checks by app id: done, or running (None).
     static CHECKS: RefCell<HashMap<u32, Option<Check>>> = RefCell::new(HashMap::new());
+    /// By app id, bumped by [`forget`]: a check of that app that started
+    /// before keeps its answer to itself.
+    static FORGOTTEN: RefCell<HashMap<u32, u64>> = RefCell::new(HashMap::new());
     /// Steam's files by app id, read under the watcher's generation.
     static LOCALS: RefCell<HashMap<u32, LocalRead>> = RefCell::new(HashMap::new());
+    /// [`installed`]'s reads by app id.
+    static INSTALLED: RefCell<HashMap<u32, InstalledRead>> = RefCell::new(HashMap::new());
+}
+
+/// What [`installed`] found (the library and branch), under which watcher
+/// generation, when.
+type InstalledRead = (Option<(PathBuf, String)>, u64, Instant);
+
+/// The library holding `app_id`'s appmanifest and the branch the install
+/// is on, for views that render every frame (the options' and Big
+/// Picture's danger zones): read again only after a Steam file change the
+/// watcher saw, or [`LOCAL_TTL`].
+pub(crate) fn installed(app_id: u32) -> Option<(PathBuf, String)> {
+    let generation = crate::services::steam_install_watch::generation();
+    if let Some(found) = INSTALLED.with(|i| {
+        i.borrow()
+            .get(&app_id)
+            .filter(|(_, at_generation, at)| {
+                *at_generation == generation && at.elapsed() < LOCAL_TTL
+            })
+            .map(|(found, ..)| found.clone())
+    }) {
+        return found;
+    }
+    let found = steam_downloads::library_of(app_id).map(|library| {
+        let branch = hydra_steam::appmanifest::read_branch(&library, app_id);
+        (library, branch)
+    });
+    INSTALLED.with(|i| {
+        i.borrow_mut()
+            .insert(app_id, (found.clone(), generation, Instant::now()))
+    });
+    found
 }
 
 impl LocalRead {
@@ -187,6 +230,8 @@ fn dev_offer(installed: Option<u64>) -> Option<Option<Offer>> {
 pub(crate) fn forget(app_id: u32) {
     CHECKS.with(|c| c.borrow_mut().remove(&app_id));
     LOCALS.with(|l| l.borrow_mut().remove(&app_id));
+    INSTALLED.with(|i| i.borrow_mut().remove(&app_id));
+    FORGOTTEN.with(|f| *f.borrow_mut().entry(app_id).or_default() += 1);
 }
 
 /// What the hero shows instead of Play for a Steam game.
@@ -264,7 +309,7 @@ fn offer(
     }
     let known = CHECKS.with(|c| c.borrow().get(&app_id).cloned());
     match known {
-        Some(Some(check)) if check.at.elapsed() < CHECK_EVERY && check.branch == branch => {
+        Some(Some(check)) if check.at.elapsed() < check.stands && check.branch == branch => {
             // against the appmanifest now (an update may have finished
             // elsewhere since)
             Offer::of(installed, check.latest, check.new_dlc)
@@ -288,6 +333,8 @@ fn check(
         return;
     };
     CHECKS.with(|c| c.borrow_mut().insert(app_id, None));
+    let forgotten = |app_id: u32| FORGOTTEN.with(|f| f.borrow().get(&app_id).copied());
+    let asked_at = forgotten(app_id);
     let branch_asked = branch.clone();
     ui_thread::spawn(
         "steam-update-check",
@@ -297,13 +344,19 @@ fn check(
             })
         },
         move |result, cx| {
-            let (latest, new_dlc) = match result {
-                Ok(latest) => (latest.build, latest.new_dlc.len()),
+            let (latest, new_dlc, stands) = match result {
+                Ok(latest) => (latest.build, latest.new_dlc.len(), CHECK_EVERY),
                 Err(error) => {
                     log::warn!("[steam] update check of {app_id}: {}", error.code());
-                    (None, 0)
+                    (None, 0, RETRY_FAILED)
                 }
             };
+            // forgotten while it ran (an update queued or done, a branch
+            // switch): the next frame asks again
+            if forgotten(app_id) != asked_at {
+                redraw(cx);
+                return;
+            }
             if let Some(offer) = Offer::of(installed, latest, new_dlc) {
                 log::info!("[steam] {app_id}: update available {offer:?}");
             }
@@ -312,6 +365,7 @@ fn check(
                     app_id,
                     Some(Check {
                         at: Instant::now(),
+                        stands,
                         branch,
                         latest,
                         new_dlc,

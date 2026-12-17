@@ -31,17 +31,10 @@ use crate::big_picture::theme;
 pub const DOWNLOADS_PRIMARY_CONTROL_ID: &str = "game-downloads-settings-primary-control";
 pub const DANGER_PRIMARY_CONTROL_ID: &str = "game-danger-zone-primary-control";
 
-/// The Steam branch buttons' focus ids (the first eight branches).
-const BRANCH_BUTTON_IDS: [&str; 8] = [
-    "game-danger-zone-steam-branch-0",
-    "game-danger-zone-steam-branch-1",
-    "game-danger-zone-steam-branch-2",
-    "game-danger-zone-steam-branch-3",
-    "game-danger-zone-steam-branch-4",
-    "game-danger-zone-steam-branch-5",
-    "game-danger-zone-steam-branch-6",
-    "game-danger-zone-steam-branch-7",
-];
+/// A Steam branch button's focus id, by its place in the list.
+fn branch_button_id(index: usize) -> String {
+    format!("game-danger-zone-steam-branch-{index}")
+}
 
 /// A branch button: the switch joins the queue, with Big Picture's toast.
 fn switch_steam_branch(app_id: &str, branch: &str, cx: &mut gpui::App) {
@@ -355,7 +348,7 @@ impl DangerState {
                     let steam_branch_app = steam_app
                         .as_deref()
                         .and_then(|app_id| app_id.parse::<u32>().ok())
-                        .filter(|app| crate::services::steam_downloads::library_of(*app).is_some());
+                        .filter(|app| crate::game::steam_update::installed(*app).is_some());
                     if let Some(app_id) = steam_app {
                         flow.advance(16.);
                         let repair = Button::new(
@@ -410,12 +403,12 @@ impl DangerState {
                         });
                         let buttons: Vec<AnyElement> = list
                             .iter()
-                            .zip(BRANCH_BUTTON_IDS)
-                            .map(|(branch, id)| {
+                            .enumerate()
+                            .map(|(index, branch)| {
                                 let name = branch.name.clone();
                                 let app = app_id.to_string();
                                 Button::new(
-                                    id,
+                                    branch_button_id(index),
                                     crate::big_picture::components::exact(
                                         &crate::game::steam_branch::label(
                                             &branch.name,
