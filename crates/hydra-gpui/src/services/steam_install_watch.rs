@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -24,6 +25,17 @@ const MANIFEST_RECHECK_DELAY: Duration = Duration::from_millis(30000);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(500);
 const LIBRARY_FOLDERS_FILE_NAME: &str = "libraryfolders.vdf";
+
+/// Counts the changes to the watched files (an app manifest or
+/// `libraryfolders.vdf` appeared, changed or went), so what is read from
+/// them can be kept until the next one (`game::steam_update`).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The changes seen so far: a cached read of Steam's files is current while
+/// this stays the same.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
 
 /// What a watched folder held at the last look: the files that matter.
 type Snapshot = HashMap<String, (u64, Option<SystemTime>)>;
@@ -131,6 +143,7 @@ fn changed_files(before: &Snapshot, after: &Snapshot) -> Vec<String> {
 /// A watched file changed: the library list is read again, or the game's
 /// refreshes are scheduled.
 fn on_file_changed(w: &mut Watch, file_name: &str, now: Instant) {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
     if file_name == LIBRARY_FOLDERS_FILE_NAME {
         w.rewatch_at = Some(now + MANIFEST_CHECK_DELAY);
         return;
@@ -263,6 +276,8 @@ fn rewatch_libraries() {
         }
         match snapshot(&directory) {
             Ok(files) => with(|w| {
+                // a new library: what it holds wasn't seen before
+                GENERATION.fetch_add(1, Ordering::Relaxed);
                 w.directories.insert(directory, files);
             }),
             Err(error) => log_unwatchable("Failed to watch", &directory, &error),
@@ -305,6 +320,7 @@ fn poll(now: Instant) {
                 Ok(after) => after,
                 Err(error) => {
                     log_unwatchable("Stopped watching", &directory, &error);
+                    GENERATION.fetch_add(1, Ordering::Relaxed);
                     w.directories.remove(&directory);
                     return;
                 }

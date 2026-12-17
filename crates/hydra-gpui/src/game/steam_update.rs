@@ -12,6 +12,13 @@
 //! `HYDRA_DEV_STEAM_NEW_DLC=<count>` pretend Steam has that build or that
 //! many new DLC for any installed Steam game, to look at the buttons
 //! without Steam.
+//!
+//! The hero asks every frame, so what the appmanifest says (which library
+//! holds the game, Steam busy with it, its build and branch) is read once
+//! and kept ([`Local`]) until the install watcher sees a Steam file change
+//! (`steam_install_watch::generation`), the game's download record moves
+//! on, or [`LOCAL_TTL`] passes. Searching every library for a manifest
+//! took ~14 ms, the whole frame.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -28,6 +35,31 @@ use crate::ui_thread;
 
 /// How long a check's answer stands.
 const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// How long a read of an appmanifest stands without a change the watcher
+/// saw (a folder it doesn't watch).
+const LOCAL_TTL: Duration = Duration::from_secs(60);
+
+/// What Steam's files say about an app on this PC.
+#[derive(Clone)]
+struct Local {
+    /// The library whose `steamapps` holds its appmanifest.
+    library: Option<std::path::PathBuf>,
+    /// Steam itself is updating it.
+    steam_updating: bool,
+    installed: Option<u64>,
+    branch: String,
+}
+
+/// A [`Local`] and what it was read under.
+struct LocalRead {
+    local: Local,
+    generation: u64,
+    /// The game's download status then (a finished install or update
+    /// rewrote the appmanifest).
+    status: Option<String>,
+    at: Instant,
+}
 
 /// One app's last check.
 #[derive(Clone)]
@@ -81,6 +113,64 @@ impl Offer {
 thread_local! {
     /// Checks by app id: done, or running (None).
     static CHECKS: RefCell<HashMap<u32, Option<Check>>> = RefCell::new(HashMap::new());
+    /// Steam's files by app id, read under the watcher's generation.
+    static LOCALS: RefCell<HashMap<u32, LocalRead>> = RefCell::new(HashMap::new());
+}
+
+impl LocalRead {
+    /// Whether nothing that could change the read happened since.
+    fn current(&self, generation: u64, status: Option<&str>) -> bool {
+        self.generation == generation
+            && self.status.as_deref() == status
+            && self.at.elapsed() < LOCAL_TTL
+    }
+}
+
+/// What Steam's files say about `app_id`, read again only after a change.
+fn local(app_id: u32, member: &LibraryGame) -> Local {
+    let generation = crate::services::steam_install_watch::generation();
+    let status = member
+        .download()
+        .and_then(|d| d.get("status"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let kept = LOCALS.with(|l| {
+        l.borrow().get(&app_id).and_then(|read| {
+            read.current(generation, status.as_deref())
+                .then(|| read.local.clone())
+        })
+    });
+    if let Some(local) = kept {
+        return local;
+    }
+    let library = steam_downloads::library_of(app_id);
+    let local = match &library {
+        Some(library) => Local {
+            steam_updating: hydra_steam::appmanifest::read_state_flags(library, app_id)
+                .is_some_and(|flags| flags & hydra_steam::appmanifest::STEAM_UPDATING != 0),
+            installed: hydra_steam::update::installed_build(library, app_id),
+            branch: hydra_steam::appmanifest::read_branch(library, app_id),
+            library: Some(library.clone()),
+        },
+        None => Local {
+            library: None,
+            steam_updating: false,
+            installed: None,
+            branch: String::new(),
+        },
+    };
+    LOCALS.with(|l| {
+        l.borrow_mut().insert(
+            app_id,
+            LocalRead {
+                local: local.clone(),
+                generation,
+                status,
+                at: Instant::now(),
+            },
+        )
+    });
+    local
 }
 
 /// `HYDRA_DEV_STEAM_UPDATE=<build>` and `HYDRA_DEV_STEAM_NEW_DLC=<count>`.
@@ -96,6 +186,7 @@ fn dev_offer(installed: Option<u64>) -> Option<Option<Offer>> {
 /// branch changes).
 pub(crate) fn forget(app_id: u32) {
     CHECKS.with(|c| c.borrow_mut().remove(&app_id));
+    LOCALS.with(|l| l.borrow_mut().remove(&app_id));
 }
 
 /// What the hero shows instead of Play for a Steam game.
@@ -155,19 +246,22 @@ fn offer(
     if queued {
         return None;
     }
-    let library = steam_downloads::library_of(app_id)?;
+    // `branch`: the one the install is on (a beta the Steam client chose
+    // stays)
+    let Local {
+        library,
+        steam_updating,
+        installed,
+        branch,
+    } = local(app_id, member);
+    let library = library?;
     // Steam itself is updating it
-    if hydra_steam::appmanifest::read_state_flags(&library, app_id)
-        .is_some_and(|flags| flags & hydra_steam::appmanifest::STEAM_UPDATING != 0)
-    {
+    if steam_updating {
         return None;
     }
-    let installed = hydra_steam::update::installed_build(&library, app_id);
     if let Some(offer) = dev_offer(installed) {
         return offer;
     }
-    // the branch the install is on (a beta the Steam client chose stays)
-    let branch = hydra_steam::appmanifest::read_branch(&library, app_id);
     let known = CHECKS.with(|c| c.borrow().get(&app_id).cloned());
     match known {
         Some(Some(check)) if check.at.elapsed() < CHECK_EVERY && check.branch == branch => {
@@ -308,6 +402,33 @@ impl GamePage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(generation: u64, status: Option<&str>, age: Duration) -> LocalRead {
+        LocalRead {
+            local: Local {
+                library: None,
+                steam_updating: false,
+                installed: Some(1),
+                branch: "public".into(),
+            },
+            generation,
+            status: status.map(str::to_string),
+            at: Instant::now().checked_sub(age).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_kept_read_stands_until_a_change() {
+        let kept = read(3, Some("active"), Duration::ZERO);
+        assert!(kept.current(3, Some("active")));
+        // the watcher saw a Steam file change
+        assert!(!kept.current(4, Some("active")));
+        // the download finished (it rewrote the appmanifest)
+        assert!(!kept.current(3, Some("complete")));
+        assert!(!kept.current(3, None));
+        // too old
+        assert!(!read(3, None, LOCAL_TTL + Duration::from_secs(1)).current(3, None));
+    }
 
     #[test]
     fn an_offer_needs_a_newer_build_or_new_dlc() {
