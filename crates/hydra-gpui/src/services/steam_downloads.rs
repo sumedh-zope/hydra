@@ -150,6 +150,11 @@ fn request(download: &Download) -> Result<install::Request, String> {
         owned_dlc: Default::default(),
         find_owned_dlc: true,
         verify: steam.get("verify").and_then(Value::as_bool) == Some(true),
+        // the Steam client's download region, so Steam offers the same
+        // servers it gives the client
+        cell_id: hydra_core::steam_apps::steam_location()
+            .and_then(|steam| hydra_steam::region::download_region(&steam))
+            .unwrap_or(0),
     })
 }
 

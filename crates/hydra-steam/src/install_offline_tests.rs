@@ -212,6 +212,7 @@ impl Library {
             owned_dlc: HashSet::from([DLC_APP]),
             find_owned_dlc: false,
             verify,
+            cell_id: 0,
         }
     }
 }

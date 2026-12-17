@@ -20,6 +20,9 @@ pub struct Session {
     turn: tokio::sync::Mutex<()>,
 }
 
+/// How many CDN servers to ask Steam for.
+const MAX_CDN_SERVERS: u32 = 30;
+
 /// A CDN auth token for one server, when the depot needs one.
 pub type CdnAuthToken = Option<String>;
 
@@ -138,14 +141,94 @@ impl Session {
         Ok(self.client.send_heartbeat().await?)
     }
 
-    /// Download servers for this machine's region.
-    pub async fn cdn_servers(&self) -> Result<Vec<CdnServer>> {
+    /// Download servers for download region `cell` (0: Steam picks by the
+    /// connection, [`crate::region`]).
+    pub async fn cdn_servers(&self, cell: u32) -> Result<Vec<CdnServer>> {
         let _turn = self.turn.lock().await;
-        let servers = self.client.get_cdn_servers(CellId(0), Some(20)).await?;
+        let servers = self
+            .client
+            .get_cdn_servers(CellId(cell), Some(MAX_CDN_SERVERS))
+            .await?;
         if servers.is_empty() {
             return Err(Error::NoCdnServers);
         }
         Ok(servers)
+    }
+
+    /// The CDN servers for `app`, the ones that can't serve it left out and
+    /// the rest in Steam's order of preference (`cdn_select::rank`). When
+    /// Steam's details on them don't come, the list as it is.
+    /// Each server comes with its priority class.
+    pub async fn cdn_servers_for(&self, app: u32, cell: u32) -> Result<Vec<(CdnServer, u32)>> {
+        let servers = self.cdn_servers(cell).await?;
+        let infos = match self.cdn_server_infos(cell).await {
+            Ok(infos) => infos,
+            Err(error) => {
+                log::warn!("[steam] no CDN server details ({error}); using the list as is");
+                Vec::new()
+            }
+        };
+        let ranked = crate::cdn_select::rank(servers, |s| s.host.as_str(), &infos, app);
+        log::info!(
+            "[steam] CDN servers for {app} (region {cell}): {}",
+            ranked
+                .iter()
+                .map(|(s, class)| {
+                    let kind = infos
+                        .iter()
+                        .find(|i| i.host == s.host)
+                        .map_or("?", |i| i.kind.as_str());
+                    format!("{} ({kind} {class})", s.host)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Ok(ranked)
+    }
+
+    /// What Steam's server list says about each server (its kind, priority,
+    /// load, the apps it serves), which steamroom's list leaves out.
+    async fn cdn_server_infos(&self, cell: u32) -> Result<Vec<crate::cdn_select::ServerInfo>> {
+        use prost::Message;
+        use steamroom::generated::{
+            CContentServerDirectoryGetServersForSteamPipeRequest as Request,
+            CContentServerDirectoryGetServersForSteamPipeResponse as Response,
+        };
+        let _turn = self.turn.lock().await;
+        let request = Request {
+            cell_id: Some(cell),
+            max_servers: Some(MAX_CDN_SERVERS),
+            ..Default::default()
+        };
+        let reply = self
+            .client
+            .call_service_method(
+                "ContentServerDirectory.GetServersForSteamPipe#1",
+                &request.encode_to_vec(),
+            )
+            .await?;
+        let reply: Response = reply.decode().map_err(|e| Error::Steam(e.to_string()))?;
+        Ok(reply
+            .servers
+            .into_iter()
+            .filter_map(|s| {
+                let host = s.host?;
+                // "host:port", as steamroom splits it
+                let host = host
+                    .rsplit_once(':')
+                    .map_or(host.as_str(), |(h, _)| h)
+                    .to_string();
+                Some(crate::cdn_select::ServerInfo {
+                    host,
+                    kind: s.r#type.unwrap_or_default(),
+                    priority_class: s.priority_class.unwrap_or(u32::MAX),
+                    weighted_load: s.weighted_load.unwrap_or(f32::MAX),
+                    allowed_app_ids: s.allowed_app_ids,
+                    steam_china_only: s.steam_china_only.unwrap_or(false),
+                    use_as_proxy: s.use_as_proxy.unwrap_or(false),
+                })
+            })
+            .collect())
     }
 
     /// The CDN auth token for a depot on `host`. Most depots need none;

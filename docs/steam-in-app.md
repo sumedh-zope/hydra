@@ -26,6 +26,14 @@ before (`steam://install`, `steam://uninstall`, the OpenID sign-in).
 The install and repair need the account signed in; without it the buttons
 fall back to the Steam client.
 
+Downloads pick their CDN servers like the Steam client does
+([`cdn_select.rs`](../crates/hydra-steam/src/cdn_select.rs)): Steam's list
+for the download region set in the Steam client, one priority class at a
+time, a few servers to start with and one more every 3 s while the download
+gets faster, slow servers replaced by the next of their class, 64 chunks in
+flight. `info.txt` logs the class, each change in the number of servers and
+every 20 s each server's share (`[steam] depot <id> CDN: …`).
+
 ## Testing without Steam
 
 See the `HYDRA_STEAM_ROOM` and `HYDRA_STEAM_DRY_RUN` rows in

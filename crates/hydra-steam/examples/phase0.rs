@@ -165,6 +165,7 @@ fn main() {
         owned_dlc: HashSet::new(),
         find_owned_dlc: true,
         verify: args.verify,
+        cell_id: 0,
     };
     let progress = Arc::new(Progress::default());
     let printer = {

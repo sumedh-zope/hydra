@@ -28,16 +28,20 @@ use steamroom::cdn::{CdnClient, CdnServer, CdnServerPool};
 use steamroom::depot::manifest::DepotManifest;
 use steamroom::depot::{DepotId, DepotKey, ManifestId};
 use steamroom::enums::DepotFileFlags;
-use steamroom_client::download::{CdnChunkFetcher, ChunkFetcher, DepotJob, OldChunkLoc};
+use steamroom_client::download::{ChunkFetcher, DepotJob, OldChunkLoc};
 use steamroom_client::event::DownloadEvent;
 use steamroom_client::manifest::parse_cdn_manifest;
 
 use crate::app_info::{AppDetails, Os, Target};
 use crate::appmanifest::{self, AppManifest, InstalledDepot};
+use crate::cdn_select::AdaptiveFetcher;
 use crate::runtime::{Cancel, block_on};
 use crate::session::Session;
 use crate::throttle::Throttled;
 use crate::{Error, Result};
+
+/// Chunks downloading at once, per depot.
+const MAX_DOWNLOADS: usize = 64;
 
 /// What to install.
 #[derive(Clone, Debug)]
@@ -59,6 +63,9 @@ pub struct Request {
     pub find_owned_dlc: bool,
     /// Check every existing file against the manifest (repair).
     pub verify: bool,
+    /// The download region to ask Steam's CDN list for: the Steam client's
+    /// ([`crate::region`]), else 0 (Steam picks by the connection).
+    pub cell_id: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,10 +421,10 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
         .iter()
         .map(|d| (d.id, d.dlc_app_id))
         .collect();
-    let servers = session.cdn_servers().await?;
-    let first_host = servers[0].host.clone();
+    let servers = session.cdn_servers_for(app, request.cell_id).await?;
+    let first_host = servers[0].0.host.clone();
     let cdn = CdnClient::new()?;
-    let pool = CdnServerPool::new(servers.clone());
+    let pool = CdnServerPool::new(servers.iter().map(|s| s.0.clone()).collect());
     let mut plans = Vec::with_capacity(selected.len());
     let mut auth_tokens = HashMap::new();
     for choice in &selected {
@@ -491,19 +498,21 @@ trait Sources {
 }
 
 struct CdnSources {
-    servers: Vec<CdnServer>,
+    /// With their priority classes, in order of preference.
+    servers: Vec<(CdnServer, u32)>,
     auth_tokens: HashMap<u32, Option<String>>,
     state_dir: PathBuf,
 }
 
 impl Sources for CdnSources {
-    type Fetcher = CdnChunkFetcher;
+    type Fetcher = AdaptiveFetcher;
 
-    fn fetcher(&self, depot: u32) -> Result<Arc<CdnChunkFetcher>> {
-        Ok(Arc::new(CdnChunkFetcher::new(
+    fn fetcher(&self, depot: u32) -> Result<Arc<AdaptiveFetcher>> {
+        Ok(Arc::new(AdaptiveFetcher::new(
             CdnClient::new()?,
-            CdnServerPool::new(self.servers.clone()),
+            self.servers.clone(),
             self.auth_tokens.get(&depot).cloned().flatten(),
+            depot,
         )))
     }
 
@@ -578,6 +587,10 @@ async fn finish<S: Sources>(
             .depot_id(DepotId(plan.depot))
             .depot_key(plan.key.clone())
             .install_dir(install_dir.clone())
+            // chunks in flight: steamroom's 16 left the line half used (the
+            // speed test in cdn_select.rs's docs); 64 filled it, more didn't
+            // add. At most 64 chunks (~1 MB each) are held at once.
+            .max_downloads(MAX_DOWNLOADS)
             // without a record of what's on disk, check the files there
             .verify(request.verify || !known)
             .event_sender(events);
@@ -807,6 +820,7 @@ mod tests {
             owned_dlc: HashSet::new(),
             find_owned_dlc: false,
             verify: false,
+            cell_id: 0,
         };
         let result = install(&request, &Arc::new(Progress::default()), &Cancel::new());
         assert!(matches!(result, Err(Error::SteamBusy { app: 620 })));
