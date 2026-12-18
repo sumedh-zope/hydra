@@ -204,7 +204,9 @@ impl ExternalTransfers for Transfers {
         let request = request(download).inspect_err(|code| report_failure(&id, code))?;
         // one install at a time: whatever runs (this record's, or another
         // game's the queue moved on from) stops before this one takes the slot
-        stop_running();
+        if let Some(stopped) = stop_running().filter(|stopped| *stopped != id) {
+            mark_paused(&stopped);
+        }
         let cancel = Cancel::new();
         let outcome = Arc::new(Mutex::new(None));
         let (live, worker) = if dry_run() {
@@ -451,9 +453,37 @@ fn stop(id: &str) {
 }
 
 /// Cancels whatever install runs and waits for its worker.
-fn stop_running() {
+/// Stops whatever install runs; the id of the record it was for.
+fn stop_running() -> Option<String> {
     let taken = running().take();
+    let id = taken.as_ref().map(|running| running.id.clone());
     cancel_and_join(taken);
+    id
+}
+
+/// A record whose install another one replaced, still saved as active
+/// (the queue didn't pause it first): paused, first in the paused list, so
+/// the Downloads page offers to resume it.
+fn mark_paused(id: &str) {
+    let db = crate::app::db();
+    let Some(record) = hydra_downloads::layout::get(&db, id) else {
+        return;
+    };
+    if hydra_downloads::layout::status(&record) != "active" {
+        return;
+    }
+    log::info!("[steam] {id} was replaced by another install: paused");
+    hydra_downloads::layout::put(&db, &hydra_downloads::layout::as_paused(record, "paused"));
+    let downloads = hydra_downloads::layout::all(&db);
+    let state = hydra_downloads::layout::normalized(&db, &downloads);
+    let mut paused = vec![id.to_string()];
+    paused.extend(state.paused_order.into_iter().filter(|e| e != id));
+    hydra_downloads::layout::set_queues(
+        &db,
+        &downloads,
+        state.queue_order.into_iter().filter(|e| e != id).collect(),
+        paused,
+    );
 }
 
 fn cancel_and_join(taken: Option<Running>) {
