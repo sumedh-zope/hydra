@@ -205,7 +205,7 @@ impl ExternalTransfers for Transfers {
         // one install at a time: whatever runs (this record's, or another
         // game's the queue moved on from) stops before this one takes the slot
         if let Some(stopped) = stop_running().filter(|stopped| *stopped != id) {
-            mark_paused(&stopped);
+            mark_paused(&crate::app::db(), &stopped);
         }
         let cancel = Cancel::new();
         let outcome = Arc::new(Mutex::new(None));
@@ -464,22 +464,21 @@ fn stop_running() -> Option<String> {
 /// A record whose install another one replaced, still saved as active
 /// (the queue didn't pause it first): paused, first in the paused list, so
 /// the Downloads page offers to resume it.
-fn mark_paused(id: &str) {
-    let db = crate::app::db();
-    let Some(record) = hydra_downloads::layout::get(&db, id) else {
+fn mark_paused(db: &hydra_db::Db, id: &str) {
+    let Some(record) = hydra_downloads::layout::get(db, id) else {
         return;
     };
     if hydra_downloads::layout::status(&record) != "active" {
         return;
     }
     log::info!("[steam] {id} was replaced by another install: paused");
-    hydra_downloads::layout::put(&db, &hydra_downloads::layout::as_paused(record, "paused"));
-    let downloads = hydra_downloads::layout::all(&db);
-    let state = hydra_downloads::layout::normalized(&db, &downloads);
+    hydra_downloads::layout::put(db, &hydra_downloads::layout::as_paused(record, "paused"));
+    let downloads = hydra_downloads::layout::all(db);
+    let state = hydra_downloads::layout::normalized(db, &downloads);
     let mut paused = vec![id.to_string()];
     paused.extend(state.paused_order.into_iter().filter(|e| e != id));
     hydra_downloads::layout::set_queues(
-        &db,
+        db,
         &downloads,
         state.queue_order.into_iter().filter(|e| e != id).collect(),
         paused,
@@ -1022,6 +1021,68 @@ pub fn dev_hook(cx: &mut gpui::App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn steam_record(app: u32, status: &str) -> hydra_downloads::layout::Download {
+        serde_json::json!({
+            "shop": "steam",
+            "objectId": app.to_string(),
+            "uri": "",
+            "folderName": app.to_string(),
+            "downloadPath": "/games/steam/steamapps/common",
+            "downloader": 17,
+            "progress": 0.4,
+            "bytesDownloaded": 0,
+            "fileSize": 0,
+            "shouldSeed": false,
+            "status": status,
+            "queued": false,
+            "timestamp": 1,
+            "extracting": false,
+            "automaticallyExtract": false,
+            "automaticallyDeleteArchiveFiles": false,
+            "steam": {"appId": app, "library": "/games/steam"},
+        })
+        .as_object()
+        .cloned()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_replaced_install_is_paused_first_in_line() {
+        use hydra_downloads::layout;
+        let dir = std::env::temp_dir().join(format!("hydra-steam-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = hydra_db::Db::open(dir.join("db")).unwrap();
+        // 440 was running and is still saved active; 620 was paused before
+        layout::put(&db, &steam_record(440, "active"));
+        layout::put(&db, &steam_record(620, "paused"));
+        let downloads = layout::all(&db);
+        layout::set_queues(&db, &downloads, vec![], vec!["steam:620".into()]);
+
+        mark_paused(&db, "steam:440");
+        let replaced = layout::get(&db, "steam:440").unwrap();
+        assert_eq!(layout::status(&replaced), "paused");
+        assert_eq!(replaced["progress"], serde_json::json!(0.4));
+        let state = layout::normalized(&db, &layout::all(&db));
+        assert_eq!(
+            state.paused_order.first().map(String::as_str),
+            Some("steam:440")
+        );
+        assert!(state.paused_order.contains(&"steam:620".to_string()));
+
+        // a record the queue already paused (or finished) is left alone
+        let mut done = steam_record(730, "complete");
+        done.insert("progress".into(), serde_json::json!(1));
+        layout::put(&db, &done);
+        mark_paused(&db, "steam:730");
+        assert_eq!(
+            layout::status(&layout::get(&db, "steam:730").unwrap()),
+            "complete"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn fake_progress_runs_through_the_stages() {
