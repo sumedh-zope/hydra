@@ -24,6 +24,33 @@ impl StoreRequest {
     pub fn decode(&self, bytes: &[u8]) -> Result<Value, SteamError> {
         (self.decode)(bytes)
     }
+
+    /// The same call as a Steam client service method
+    /// ("Player/GetOwnedGames" is "Player.GetOwnedGames#1").
+    pub fn service_method(&self) -> String {
+        format!("{}#1", self.method.replacen('/', ".", 1))
+    }
+
+    /// The protobuf request body.
+    pub fn body(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+
+    #[test]
+    fn a_store_request_names_its_client_service_method() {
+        assert_eq!(
+            last_played_request().service_method(),
+            "Player.ClientGetLastPlayedTimes#1"
+        );
+        let family = family_playtime_request("123").unwrap();
+        assert_eq!(family.service_method(), "FamilyGroups.GetPlaytimeSummary#1");
+        assert!(!family.body().is_empty());
+    }
 }
 
 fn serialize_response<T: Message + Default + Serialize>(bytes: &[u8]) -> Result<Value, SteamError> {

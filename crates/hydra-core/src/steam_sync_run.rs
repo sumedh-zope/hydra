@@ -56,6 +56,13 @@ pub struct CommunityPage {
 pub trait SteamAccess: Sync {
     /// The store session (its Web API token): the hidden store page.
     fn store_session(&self) -> Result<SteamStoreSession, SteamError>;
+    /// The store session for the account linked to Hydra (`linked`, a
+    /// SteamID64). An access with more than one way in picks the one
+    /// signed in to that account.
+    fn store_session_for(&self, linked: &str) -> Result<SteamStoreSession, SteamError> {
+        let _ = linked;
+        self.store_session()
+    }
     /// The Community session: the hidden Community page and its cookies.
     fn community_session(&self) -> Result<CommunitySession, SteamError>;
     /// A Steam Web API call: the parsed body; errors carry Steam's status.
@@ -251,11 +258,11 @@ impl Run<'_> {
         if status.get("connected") != Some(&Value::Bool(true)) {
             return Err(SteamError::SessionRequired);
         }
-        let store_session = self.signalled(self.steam.store_session())?;
         let linked = status
             .get("steamId64")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let store_session = self.signalled(self.steam.store_session_for(linked))?;
         if store_session.steam_id64 != linked {
             self.log(&format!(
                 "Steam Store session does not match linked SteamID64 {} {linked}",

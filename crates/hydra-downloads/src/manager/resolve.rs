@@ -305,7 +305,7 @@ impl Manager {
             }
             Downloader::TorBox => Some(self.torbox_options(download).await?),
             Downloader::Hydra => return Err(DlError::msg(key::NOT_CACHED_ON_HYDRA)),
-            Downloader::Torrent | Downloader::Epic => None,
+            Downloader::Torrent | Downloader::Epic | Downloader::Steam => None,
         })
     }
 
@@ -486,7 +486,10 @@ impl Manager {
         let Some(downloader) = downloader_of(download) else {
             return Ok(());
         };
-        if matches!(downloader, Downloader::Torrent | Downloader::Epic) {
+        if matches!(
+            downloader,
+            Downloader::Torrent | Downloader::Epic | Downloader::Steam
+        ) {
             return Ok(());
         }
         let id = crate::layout::id(download);

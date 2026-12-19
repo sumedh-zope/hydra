@@ -10,16 +10,18 @@
 
 mod batches;
 mod disk;
-mod epic;
+mod external;
 mod network;
 mod orchestrate;
 mod resolve;
+#[cfg(test)]
+mod steam_tests;
 mod torrent;
 
 pub use disk::{
     DiskSpace, DiskUsage, MINIMUM_FREE_DISK_SPACE_BYTES, disk_usage, download_disk_space,
 };
-pub use epic::{EpicProgress, EpicTransfers};
+pub use external::{ExternalProgress, ExternalTransfers, Removal};
 pub use orchestrate::PlacementTarget;
 pub use resolve::TorrentFiles;
 pub use torrent::status::SEEDING as TORRENT_SEEDING;
@@ -175,8 +177,8 @@ struct Core {
     batch: Option<batches::Batch>,
     /// Cancels the link resolution of the start.
     preparation: Option<CancellationToken>,
-    /// The slot belongs to the Epic transfer.
-    epic: bool,
+    /// The slot belongs to an external transfer (Epic or Steam).
+    external: bool,
     /// The slot belongs to a torrent.
     torrent: bool,
     advance_pending: bool,
@@ -198,7 +200,9 @@ pub struct Manager {
     prepared_real_debrid: Mutex<HashMap<String, resolve::PreparedRd>>,
     preparations: Mutex<orchestrate::Preparations>,
     /// The Epic downloader the app installs.
-    epic: Mutex<Option<Arc<dyn EpicTransfers>>>,
+    epic: Mutex<Option<Arc<dyn ExternalTransfers>>>,
+    /// The Steam downloader the app installs (hydra-steam).
+    steam: Mutex<Option<Arc<dyn ExternalTransfers>>>,
     /// The libtorrent engine the app installs.
     torrent: Mutex<Option<Arc<dyn TorrentBridge>>>,
     /// The engine was started (with the network interface and speed limit
@@ -238,7 +242,18 @@ fn downloader_of(d: &Download) -> Option<Downloader> {
 }
 
 fn is_http(downloader: Downloader) -> bool {
-    downloader != Downloader::Torrent && downloader != Downloader::Epic
+    !matches!(
+        downloader,
+        Downloader::Torrent | Downloader::Epic | Downloader::Steam
+    )
+}
+
+/// Epic and Steam: the app's own transfers ([`ExternalTransfers`]) run them.
+pub(crate) fn is_external(download: &Download) -> bool {
+    matches!(
+        downloader_of(download),
+        Some(Downloader::Epic | Downloader::Steam)
+    )
 }
 
 impl Manager {
@@ -271,6 +286,7 @@ impl Manager {
             prepared_real_debrid: Mutex::new(HashMap::new()),
             preparations: Mutex::new(orchestrate::Preparations::default()),
             epic: Mutex::new(None),
+            steam: Mutex::new(None),
             torrent: Mutex::new(None),
             torrent_ready: AtomicBool::new(false),
             torrent_closing: AtomicBool::new(false),
@@ -305,6 +321,7 @@ impl Manager {
             }
         }
         self.apply_torrent_speed_limit(bytes_per_second);
+        self.apply_external_speed_limit(bytes_per_second);
     }
 
     // ---- starting a download
@@ -620,9 +637,10 @@ impl Manager {
                 return Ok(None);
             }
             log::error!("[Downloads] Could not start {id}: {error}");
-            // An Epic start wrote its error code into the record (epic.error).
+            // An Epic or Steam start wrote its error code into the record
+            // (epic.error / steam.error).
             let active = match layout::get(&self.db, &id) {
-                Some(saved) if downloader_of(&saved) == Some(Downloader::Epic) => saved,
+                Some(saved) if is_external(&saved) => saved,
                 _ => active,
             };
             let failed = layout::as_paused(active, "error");
@@ -648,8 +666,8 @@ impl Manager {
         let id = layout::id(download);
         let downloader =
             downloader_of(download).ok_or_else(|| DlError::msg("Unknown downloader"))?;
-        if downloader == Downloader::Epic {
-            return self.start_epic_download(download, &id);
+        if matches!(downloader, Downloader::Epic | Downloader::Steam) {
+            return self.start_external_download(download, &id);
         }
         if downloader == Downloader::Torrent {
             return self.start_torrent_download(download, &id);
@@ -671,7 +689,7 @@ impl Manager {
             core.preparing = true;
             core.http = None;
             core.batch = None;
-            core.epic = false;
+            core.external = false;
             core.torrent = false;
             core.generation
         };
@@ -721,7 +739,7 @@ impl Manager {
             core.preparing = false;
             core.http = None;
             core.batch = None;
-            core.epic = false;
+            core.external = false;
             core.torrent = false;
         }
         self.emit(Event::Progress(None));
@@ -753,7 +771,7 @@ impl Manager {
 
     /// Stops the transfer, keeps its progress.
     fn pause_runtime(&self, id: &str) {
-        let (http, generation, epic, torrent) = {
+        let (http, generation, external, torrent) = {
             let mut core = self.core();
             if core.downloading_id.as_deref() != Some(id) {
                 return;
@@ -765,13 +783,13 @@ impl Manager {
             (
                 core.http.clone(),
                 core.generation,
-                std::mem::take(&mut core.epic),
+                std::mem::take(&mut core.external),
                 std::mem::take(&mut core.torrent),
             )
         };
-        if epic {
+        if external {
             // Legendary resumes from its own chunk state; the record keeps the progress.
-            self.stop_epic(id);
+            self.stop_external(id);
         }
         if torrent {
             // libtorrent keeps the pieces; the record keeps the progress.
@@ -816,9 +834,9 @@ impl Manager {
                 preparation.cancel();
             }
             core.batch = None;
-            if std::mem::take(&mut core.epic) {
+            if std::mem::take(&mut core.external) {
                 drop(core);
-                self.stop_epic(id);
+                self.stop_external(id);
                 core = self.core();
             }
             if std::mem::take(&mut core.torrent) {
@@ -891,9 +909,9 @@ impl Manager {
             if let Some(preparation) = core.preparation.take() {
                 preparation.cancel();
             }
-            if core.epic {
+            if core.external {
                 drop(core);
-                self.stop_epic(id);
+                self.stop_external(id);
             }
         }
     }
@@ -964,7 +982,7 @@ impl Manager {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
             if !matches!(layout::status(&download), "paused" | "active" | "error")
-                || (progress == 1.0 && downloader_of(&download) != Some(Downloader::Epic))
+                || (progress == 1.0 && !is_external(&download))
             {
                 return Ok(false);
             }
@@ -1174,7 +1192,7 @@ impl Manager {
                 layout::remove(&self.db, &layout::id(&download), &layout::all(&self.db));
             }
             Ok(None) => {}
-            Err(_) if downloader_of(&download) != Some(Downloader::Epic) => {
+            Err(_) if !is_external(&download) => {
                 layout::put(&self.db, &download);
                 layout::save(&self.db, state);
             }
@@ -1186,13 +1204,13 @@ impl Manager {
     // ---- watching the downloads (every 2 seconds)
 
     pub fn watch(self: &Arc<Self>) {
-        let (id, http, preparing, epic, torrent, generation) = {
+        let (id, http, preparing, external, torrent, generation) = {
             let core = self.core();
             (
                 core.downloading_id.clone(),
                 core.http.clone(),
                 core.preparing,
-                core.epic,
+                core.external,
                 core.torrent,
                 core.generation,
             )
@@ -1210,8 +1228,8 @@ impl Manager {
             return;
         };
         let game: Option<Value> = self.db.get_in(keys::GAMES, &id);
-        if epic {
-            self.watch_epic(&id, download, game, preparing, generation);
+        if external {
+            self.watch_external(&id, download, game, preparing, generation);
             return;
         }
         if torrent {

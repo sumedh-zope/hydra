@@ -900,14 +900,31 @@ impl GamePage {
         let steam_option = self.steam_option(&term, r.fingerprints.is_empty());
         let steam_title = steam_option.as_ref().map(|(title, _)| title.clone());
         if let Some((title, app_id)) = steam_option {
+            // the row's bounds: the Steam library menu opens at it
+            let anchor: BoundsCell = Default::default();
             list.push(
                 div()
                     .id("repack-steam")
                     .map(repack_row)
-                    // install through Steam, then close
+                    .child({
+                        let anchor = anchor.clone();
+                        gpui::canvas(move |b, _, _| anchor.set(Some(b)), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0()
+                    })
+                    // install through Steam (into the library picked, when
+                    // there's a choice), then close
                     .on_click(cx.listener(move |page: &mut GamePage, _, _, cx| {
-                        install_on_steam(&app_id);
-                        page.close_repacks(cx);
+                        let weak = cx.entity().downgrade();
+                        crate::services::steam_downloads::install_with_choice(
+                            &app_id,
+                            anchor.get(),
+                            move |cx| {
+                                let _ = weak.update(cx, |page, cx| page.close_repacks(cx));
+                            },
+                            cx,
+                        );
+                        let _ = page;
                     }))
                     .child(
                         div()
@@ -1940,15 +1957,6 @@ impl GamePage {
             },
         ))
     }
-}
-
-/// Installs through Steam: steam://install/<appid>
-fn install_on_steam(app_id: &str) {
-    if app_id.is_empty() || !app_id.chars().all(|c| c.is_ascii_digit()) {
-        return;
-    }
-    crate::services::checkout::open_external(&format!("steam://install/{app_id}"));
-    crate::services::steam_install_watch::watch_app_install(app_id);
 }
 
 /// button.button--dark.repacks-modal__repack-button: 8px corners, 16px in

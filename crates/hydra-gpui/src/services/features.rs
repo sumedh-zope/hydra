@@ -63,6 +63,8 @@ pub fn load(_cx: &mut App) {
                 );
                 FEATURES.with(|f| *f.borrow_mut() = Some(names));
                 LOADED.with(|l| l.set(true));
+                // switches other threads read
+                super::steam_room::enabled();
                 cx.refresh_windows();
             }
         },
