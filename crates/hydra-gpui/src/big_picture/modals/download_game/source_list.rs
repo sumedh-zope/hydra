@@ -76,7 +76,7 @@ impl DownloadGameModal {
                     root.update(cx, |_, cx| cx.notify());
                 }
             });
-            return free.then_some((object_id, true));
+            return free.map(|claim| (object_id, claim));
         };
         let no_executable = member.str("executablePath").is_none_or(str::is_empty)
             || crate::services::steam_executable_check::is_non_steam_executable(&member.0);

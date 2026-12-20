@@ -11,8 +11,8 @@ publish.workspace = true
 # 0.3.0 builds reqwest and tokio-tungstenite on aws-lc-rs, while this commit
 # uses rustls-no-provider with ring, like the rest of the workspace. Move to a
 # crates.io release once one carries that change.
-steamroom = { git = "https://github.com/sumedh-zope/steamroom", rev = "bb2186f177c19c113ae7f374a89f94f5ffd37c7c" }
-steamroom-client = { git = "https://github.com/sumedh-zope/steamroom", rev = "bb2186f177c19c113ae7f374a89f94f5ffd37c7c" }
+steamroom = { git = "https://github.com/sumedh-zope/steamroom", rev = "1add0e23cf4ca7fa864d6974e6126ed998c153aa" }
+steamroom-client = { git = "https://github.com/sumedh-zope/steamroom", rev = "1add0e23cf4ca7fa864d6974e6126ed998c153aa" }
 tokio.workspace = true
 # the free space on the library's drive, checked before downloading
 fs2 = "0.4"

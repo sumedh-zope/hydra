@@ -41,6 +41,11 @@ impl Session {
         })
     }
 
+    /// The country Steam placed the connection in at sign-in.
+    pub fn country(&self) -> Option<&str> {
+        self.client.ip_country_code()
+    }
+
     /// The app's product info as a KeyValue tree (its `appinfo` root).
     pub async fn app_info(&self, app: u32) -> Result<KeyValue> {
         Ok(self.app_info_with_token(app).await?.1)

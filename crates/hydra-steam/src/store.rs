@@ -33,6 +33,8 @@ struct StoreItemId {
 struct StoreBrowseContext {
     #[prost(string, optional, tag = "1")]
     language: Option<String>,
+    #[prost(string, optional, tag = "3")]
+    country_code: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -106,11 +108,22 @@ pub struct FreeStatus {
     pub free: bool,
 }
 
-fn request_body(apps: &[u32], language: &str) -> Vec<u8> {
-    request_body_with(apps, language, false)
+/// The store answers InvalidParam without a country: the one Steam placed
+/// the session in, else the US.
+fn country_of(session: &Session) -> &str {
+    session.country().unwrap_or("US")
 }
 
-fn request_body_with(apps: &[u32], language: &str, purchase_options: bool) -> Vec<u8> {
+fn request_body(apps: &[u32], language: &str, country: &str) -> Vec<u8> {
+    request_body_with(apps, language, country, false)
+}
+
+fn request_body_with(
+    apps: &[u32],
+    language: &str,
+    country: &str,
+    purchase_options: bool,
+) -> Vec<u8> {
     GetItemsRequest {
         ids: apps
             .iter()
@@ -118,6 +131,7 @@ fn request_body_with(apps: &[u32], language: &str, purchase_options: bool) -> Ve
             .collect(),
         context: Some(StoreBrowseContext {
             language: Some(language.to_string()),
+            country_code: Some(country.to_string()),
         }),
         data_request: Some(StoreBrowseItemDataRequest {
             include_all_purchase_options: purchase_options.then_some(true),
@@ -185,7 +199,10 @@ fn read_free_status(app: u32, body: &[u8]) -> Result<FreeStatus> {
 /// Asks the store whether `app` is free to add and already owned.
 pub async fn free_status(session: &Session, app: u32, language: &str) -> Result<FreeStatus> {
     let reply = session
-        .call_service(GET_ITEMS, &request_body_with(&[app], language, true))
+        .call_service(
+            GET_ITEMS,
+            &request_body_with(&[app], language, country_of(session), true),
+        )
         .await?;
     let status = read_free_status(app, &reply)?;
     log::info!(
@@ -201,7 +218,10 @@ pub async fn ownership(session: &Session, apps: &[u32], language: &str) -> Resul
     let mut ownership = Ownership::default();
     for batch in apps.chunks(BATCH) {
         let reply = session
-            .call_service(GET_ITEMS, &request_body(batch, language))
+            .call_service(
+                GET_ITEMS,
+                &request_body(batch, language, country_of(session)),
+            )
             .await?;
         read_answer(batch, &reply, &mut ownership)?;
     }
@@ -304,7 +324,12 @@ mod tests {
     #[test]
     fn the_free_status_request_asks_for_purchase_options() {
         let request =
-            GetItemsRequest::decode(&*request_body_with(&[570], "english", true)).unwrap();
+            GetItemsRequest::decode(&*request_body_with(&[570], "english", "SE", true)).unwrap();
+        // the store refuses a request without a country
+        assert_eq!(
+            request.context.and_then(|c| c.country_code).as_deref(),
+            Some("SE")
+        );
         let data = request.data_request.unwrap();
         assert_eq!(data.include_all_purchase_options, Some(true));
         assert_eq!(data.apply_user_filters, Some(true));
@@ -312,7 +337,7 @@ mod tests {
 
     #[test]
     fn the_request_asks_for_the_users_filters() {
-        let body = request_body(&[10, 11], "english");
+        let body = request_body(&[10, 11], "english", "SE");
         let request = GetItemsRequest::decode(&*body).unwrap();
         assert_eq!(request.ids.len(), 2);
         assert_eq!(

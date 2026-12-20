@@ -764,10 +764,10 @@ impl GamePage {
                 })
         });
         let Some(member) = member else {
-            // a free game the account doesn't have
-            if !super::steam_free::offered(&self.route.shop, &self.route.object_id, redraw) {
-                return None;
-            }
+            // a free game the account doesn't have, or one it owns that has
+            // no import yet
+            let claim =
+                super::steam_free::offered(&self.route.shop, &self.route.object_id, redraw)?;
             let title = self
                 .details
                 .as_ref()
@@ -775,7 +775,7 @@ impl GamePage {
                 .unwrap_or_else(|| self.route.title.clone());
             let matches =
                 term.is_empty() || "steam".contains(term) || title.to_lowercase().contains(term);
-            return matches.then(|| (title.into(), self.route.object_id.clone(), true));
+            return matches.then(|| (title.into(), self.route.object_id.clone(), claim));
         };
         let entry = self.entry.as_ref()?;
         // no executable yet, or one that isn't Steam's

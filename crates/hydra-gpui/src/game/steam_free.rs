@@ -39,36 +39,36 @@ fn dev_free() -> bool {
     std::env::var_os("HYDRA_DEV_STEAM_FREE").is_some()
 }
 
-/// Whether the claim row shows for a Steam game: Hydra's own Steam client
-/// signed in, and the store says the game is free and not owned. Asks the
-/// store when there's no fresh answer; `redraw` runs once it's in. False
-/// while asking.
+/// The Steam row for a game with no Steam import, from Hydra's own Steam
+/// client (signed in) and the store: Some(true) "add to library and
+/// install" (free, not owned), Some(false) the plain install (the account
+/// owns it, for example just claimed while the library sync hasn't brought
+/// the import), None no row. Asks the store when there's no fresh answer;
+/// `redraw` runs once it's in. None while asking.
 pub(crate) fn offered(
     shop: &str,
     app_id: &str,
     redraw: impl FnOnce(&mut App) + Send + 'static,
-) -> bool {
+) -> Option<bool> {
     if shop != "steam" {
-        return false;
+        return None;
     }
-    let Some(app) = app_number(app_id) else {
-        return false;
-    };
+    let app = app_number(app_id)?;
     if dev_free() {
-        return true;
+        return Some(true);
     }
     if !steam_room::enabled() {
-        return false;
+        return None;
     }
-    let Some(account) = steam_room::device_account() else {
-        return false;
-    };
+    let account = steam_room::device_account()?;
     let known = STATUS.with(|s| s.borrow().get(&app).cloned());
     match known {
-        Some(Some((at, status))) if at.elapsed() < STATUS_FOR => {
-            status.is_some_and(|s| s.free && !s.owned)
-        }
-        Some(None) => false,
+        Some(Some((at, status))) if at.elapsed() < STATUS_FOR => match status? {
+            FreeStatus { owned: true, .. } => Some(false),
+            FreeStatus { free: true, .. } => Some(true),
+            _ => None,
+        },
+        Some(None) => None,
         _ => {
             STATUS.with(|s| s.borrow_mut().insert(app, None));
             ui_thread::spawn(
@@ -79,14 +79,14 @@ pub(crate) fn offered(
                 move |result, cx| {
                     let status = result
                         .inspect_err(|error| {
-                            log::warn!("[steam] free status of {app}: {}", error.code())
+                            log::warn!("[steam] free status of {app}: {} ({error})", error.code())
                         })
                         .ok();
                     STATUS.with(|s| s.borrow_mut().insert(app, Some((Instant::now(), status))));
                     redraw(cx);
                 },
             );
-            false
+            None
         }
     }
 }
