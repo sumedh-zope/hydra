@@ -66,11 +66,13 @@ pub mod rendering;
 pub mod save_stats;
 pub mod social;
 pub mod steam_browser;
+pub mod steam_downloads;
 pub mod steam_executable_check;
 pub mod steam_install_watch;
 pub mod steam_openid;
 #[cfg(target_os = "linux")]
 pub mod steam_page_helper;
+pub mod steam_room;
 pub mod steam_sessions;
 pub mod steam_shortcuts;
 pub mod steam_sync;

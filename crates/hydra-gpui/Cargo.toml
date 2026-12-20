@@ -49,6 +49,7 @@ hydra-downloads = { path = "../hydra-downloads" }
 hydra-torrent = { path = "../hydra-torrent" }
 # the Epic Games integration (Legendary, the session store, the sync)
 hydra-epic = { path = "../hydra-epic" }
+hydra-steam = { path = "../hydra-steam" }
 # in-game screenshots: the hotkey, foreground detection, frame capture
 hydra-capture = { path = "../hydra-capture" }
 # the auto-updater: feed, verified download, install

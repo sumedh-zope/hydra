@@ -762,7 +762,13 @@ impl GamePage {
                             crate::services::deleting::end(&deleting_key, cx);
                             if let Err(error) = result {
                                 log::error!("Failed to remove files: {error}");
-                                toast::error(tr("game_details.remove_files_failed"), cx);
+                                toast::error(
+                                    crate::services::epic::removal_error_text(
+                                        &error,
+                                        "game_details.remove_files_failed",
+                                    ),
+                                    cx,
+                                );
                             }
                             let _ = weak.update(cx, |page, cx| {
                                 if let Some(o) = page.options.as_mut() {
@@ -1502,6 +1508,74 @@ impl GamePage {
                             |page: &mut GamePage, _, _, cx| page.open_reset_achievements(cx),
                         )),
                     ));
+                    // Update and repair, with Hydra's own Steam client
+                    let steam_app = if o.shop == "steam" && has_files {
+                        Some(o.object_id.clone())
+                    } else {
+                        super::option_actions::steam_target_app_id()
+                    };
+                    if let Some(app_id) = steam_app
+                        .filter(|_| crate::services::steam_downloads::available() && !downloading)
+                    {
+                        rows.push(danger_row(
+                            tr("settings.steam_room_verify_label"),
+                            tr("settings.steam_room_verify_description"),
+                            o.deleting,
+                            warning_button(
+                                "options-steam-verify",
+                                tr("settings.steam_room_verify"),
+                                {
+                                    let app_id = app_id.clone();
+                                    move |_, _, cx| {
+                                        crate::services::steam_downloads::verify(&app_id, cx)
+                                    }
+                                },
+                            ),
+                        ));
+                        // the branch (beta), once it is in a Steam library
+                        if let Some(app) = app_id
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|app| super::steam_update::installed(*app).is_some())
+                        {
+                            let on = super::steam_branch::current(app);
+                            let anchor: super::download_flow::BoundsCell = Default::default();
+                            rows.push(danger_row(
+                                tr("settings.steam_room_branch_label"),
+                                tr_with(
+                                    "settings.steam_room_branch_description",
+                                    &[(
+                                        "branch",
+                                        super::steam_branch::label(&on, None).to_string().into(),
+                                    )],
+                                ),
+                                o.deleting,
+                                warning_button(
+                                    "options-steam-branch",
+                                    tr("settings.steam_room_branch_change"),
+                                    {
+                                        let anchor = anchor.clone();
+                                        move |_, _, cx| {
+                                            super::steam_branch::choose(
+                                                app_id.clone(),
+                                                anchor.get(),
+                                                cx,
+                                            )
+                                        }
+                                    },
+                                )
+                                .relative()
+                                .child(
+                                    gpui::canvas(
+                                        move |b, _, _| anchor.set(Some(b)),
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                ),
+                            ));
+                        }
+                    }
                     rows.push(danger_row(
                         tr("game_details.danger_files_label"),
                         files_description,

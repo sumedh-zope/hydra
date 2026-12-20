@@ -31,6 +31,41 @@ use crate::big_picture::theme;
 pub const DOWNLOADS_PRIMARY_CONTROL_ID: &str = "game-downloads-settings-primary-control";
 pub const DANGER_PRIMARY_CONTROL_ID: &str = "game-danger-zone-primary-control";
 
+/// A Steam branch button's focus id, by its place in the list.
+fn branch_button_id(index: usize) -> String {
+    format!("game-danger-zone-steam-branch-{index}")
+}
+
+/// A branch button: the switch joins the queue, with Big Picture's toast.
+fn switch_steam_branch(app_id: &str, branch: &str, cx: &mut gpui::App) {
+    match crate::game::steam_branch::switch(app_id, branch) {
+        Ok(()) => toast::show_success(
+            tr_with(
+                "settings.steam_room_branch_started",
+                &[(
+                    "branch",
+                    crate::game::steam_branch::label(branch, None)
+                        .to_string()
+                        .into(),
+                )],
+            ),
+            ToastOptions::default(),
+            cx,
+        ),
+        Err(code) => {
+            log::warn!("[steam] branch switch of {app_id}: {code}");
+            toast::show_error(
+                tr(&format!(
+                    "settings.{}",
+                    crate::services::steam_room::error_key(code)
+                )),
+                ToastOptions::default(),
+                cx,
+            );
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
     RemoveFromLibrary,
@@ -300,6 +335,128 @@ impl DangerState {
                         )
                         .into_any_element(),
                     );
+                    // Update and repair, with Hydra's own Steam client: a
+                    // Steam game Hydra or Steam installed
+                    let steam_app = match &target {
+                        Some(Target::Steam(app_id, _)) => Some(app_id.clone()),
+                        Some(Target::Hydra(shop, app_id, _)) if shop == "steam" => {
+                            Some(app_id.clone())
+                        }
+                        _ => None,
+                    }
+                    .filter(|_| crate::services::steam_downloads::available() && !downloading);
+                    let steam_branch_app = steam_app
+                        .as_deref()
+                        .and_then(|app_id| app_id.parse::<u32>().ok())
+                        .filter(|app| crate::game::steam_update::installed(*app).is_some());
+                    if let Some(app_id) = steam_app {
+                        flow.advance(16.);
+                        let repair = Button::new(
+                            "game-danger-zone-steam-verify",
+                            crate::big_picture::components::exact(&tr(
+                                "settings.steam_room_verify",
+                            )),
+                        )
+                        .variant(Variant::Secondary)
+                        .on_click(Handler::new(move |_, cx| {
+                            match crate::services::steam_downloads::queue_verify(&app_id) {
+                                Ok(()) => toast::show_success(
+                                    tr("settings.steam_room_verify_started"),
+                                    ToastOptions::default(),
+                                    cx,
+                                ),
+                                Err(code) => {
+                                    log::warn!("[steam] verify of {app_id} unavailable: {code}");
+                                    toast::show_error(
+                                        tr(&format!(
+                                            "settings.{}",
+                                            crate::services::steam_room::error_key(code)
+                                        )),
+                                        ToastOptions::default(),
+                                        cx,
+                                    );
+                                }
+                            }
+                        }))
+                        .render(window);
+                        sections.push(
+                            settings_section(
+                                tr("settings.steam_room_verify_label"),
+                                tr("settings.steam_room_verify_description"),
+                                width,
+                                &mut flow,
+                                44.,
+                                div().flex().flex_col().w_full().child(repair),
+                                window,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                    // the Steam branch (beta): one button per branch
+                    // Steam offers, the current one off
+                    if let Some(app_id) = steam_branch_app {
+                        let on = crate::game::steam_branch::current(app_id);
+                        let list = crate::game::steam_branch::cached(app_id, |cx| {
+                            if let Some(root) = crate::big_picture::root() {
+                                root.update(cx, |_, cx| cx.notify());
+                            }
+                        });
+                        let buttons: Vec<AnyElement> = list
+                            .iter()
+                            .enumerate()
+                            .map(|(index, branch)| {
+                                let name = branch.name.clone();
+                                let app = app_id.to_string();
+                                Button::new(
+                                    branch_button_id(index),
+                                    crate::big_picture::components::exact(
+                                        &crate::game::steam_branch::label(
+                                            &branch.name,
+                                            branch.description.as_deref(),
+                                        ),
+                                    ),
+                                )
+                                .variant(Variant::Secondary)
+                                .disabled(branch.name == on)
+                                .on_click(Handler::new(move |_, cx| {
+                                    switch_steam_branch(&app, &name, cx)
+                                }))
+                                .render(window)
+                            })
+                            .collect();
+                        let count = buttons.len() as f32;
+                        flow.advance(16.);
+                        let description = format!(
+                            "{} {}",
+                            tr_with(
+                                "settings.steam_room_branch_description",
+                                &[(
+                                    "branch",
+                                    crate::game::steam_branch::label(&on, None)
+                                        .to_string()
+                                        .into()
+                                )],
+                            ),
+                            tr("settings.steam_room_branch_big_picture_password")
+                        );
+                        sections.push(
+                            settings_section(
+                                tr("settings.steam_room_branch_label"),
+                                description.into(),
+                                width,
+                                &mut flow,
+                                (44. * count + 8. * (count - 1.)).max(0f32),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .w_full()
+                                    .children(buttons),
+                                window,
+                            )
+                            .into_any_element(),
+                        );
+                    }
                     flow.advance(16.);
                     let (section_title, description) = match &target {
                         Some(Target::Steam(_, steam_title)) => (
@@ -775,18 +932,21 @@ impl super::GameSettingsModal {
                                 if let Err(error) = &result {
                                     log::error!("Failed to remove game files: {error}");
                                 }
-                                if result.is_ok() {
-                                    toast::show_success(
+                                match &result {
+                                    Ok(()) => toast::show_success(
                                         "Game files removed",
                                         ToastOptions::default(),
                                         cx,
-                                    );
-                                } else {
-                                    toast::show_error(
-                                        tr("big_picture.remove_game_files_failed"),
+                                    ),
+                                    Err(error) => toast::show_error(
+                                        crate::services::epic::removal_error_text(
+                                            error,
+                                            "big_picture.remove_game_files_failed",
+                                        )
+                                        .to_string(),
                                         ToastOptions::default(),
                                         cx,
-                                    );
+                                    ),
                                 }
                                 crate::big_picture::library::reload(cx);
                                 update(access, cx, |m, _| m.danger.clear());

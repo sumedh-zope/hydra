@@ -172,18 +172,24 @@ pub(crate) fn has_steam_target() -> bool {
     with(|s| s.steam_target.is_some())
 }
 
+/// The Steam app id of the Steam install that is the remove-files target.
+pub(crate) fn steam_target_app_id() -> Option<String> {
+    with(|s| s.steam_target.as_ref().map(|(app_id, _)| app_id.clone()))
+}
+
 /// "Remove files" with Steam as the target: the Steam uninstall confirmation.
 pub(crate) fn steam_target_remove_files(cx: &mut App) -> bool {
     let Some((_, title)) = with(|s| s.steam_target.clone()) else {
         return false;
     };
+    let key = steam_uninstall_text();
     let mut confirm = Confirm::new(
-        tr("game_details.steam_uninstall_title"),
+        tr(&format!("game_details.{key}_title")),
         tr_with(
-            "game_details.steam_uninstall_description",
+            &format!("game_details.{key}_description"),
             &[("game", title.into())],
         ),
-        tr("game_details.steam_uninstall_confirm"),
+        tr(&format!("game_details.{key}_confirm")),
         tr("game_details.cancel"),
         true,
         |_, cx| steam_uninstall(cx),
@@ -191,6 +197,18 @@ pub(crate) fn steam_target_remove_files(cx: &mut App) -> bool {
     confirm.delete_layout = true;
     modal::confirm(confirm, cx);
     true
+}
+
+/// The Steam uninstall confirmation's text keys (`game_details.<key>_title`,
+/// `_description`, `_confirm`): with Hydra's own Steam client on, Hydra
+/// removes the install itself, so the text says so instead of "Steam should
+/// open".
+pub(crate) fn steam_uninstall_text() -> &'static str {
+    if crate::services::steam_downloads::available() {
+        "steam_remove"
+    } else {
+        "steam_uninstall"
+    }
 }
 
 /// steam://uninstall/<appid> after re-checking the target.
@@ -203,9 +221,40 @@ fn steam_uninstall(cx: &mut App) {
 }
 
 /// Asks Steam to uninstall the app (steam://uninstall/<appid>), then the
-/// success toast.
+/// success toast. With Hydra's own Steam client on and signed in, Hydra
+/// removes the install itself (the folder the game's appmanifest names,
+/// then the manifest).
 pub(crate) fn request_steam_uninstall(app_id: &str, cx: &mut App) {
     let app_id = app_id.to_string();
+    if crate::services::steam_downloads::available() {
+        ui_thread::spawn(
+            "steam-uninstall",
+            {
+                let app_id = app_id.clone();
+                move || crate::services::steam_downloads::uninstall_blocking(&app_id)
+            },
+            move |result: Result<(), String>, cx| {
+                match result {
+                    Ok(()) => {
+                        crate::services::steam_install_watch::watch_app_install(&app_id);
+                        toast::success(tr("settings.steam_room_uninstalled"), cx);
+                    }
+                    Err(code) => {
+                        log::error!("[steam] uninstall of {app_id} failed: {code}");
+                        toast::error(
+                            tr(&format!(
+                                "settings.{}",
+                                crate::services::steam_room::error_key(&code)
+                            )),
+                            cx,
+                        );
+                    }
+                }
+                cx.refresh_windows();
+            },
+        );
+        return;
+    }
     let url = format!("steam://uninstall/{app_id}");
     ui_thread::spawn(
         "steam-uninstall",

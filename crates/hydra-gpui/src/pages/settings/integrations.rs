@@ -35,6 +35,9 @@ pub use steam::{on_steam_openid_return, on_steam_sync_finished, on_steam_sync_pr
 
 #[path = "integrations_epic.rs"]
 mod epic;
+
+#[path = "integrations_steam_room.rs"]
+mod steam_room;
 pub use epic::{on_epic_state, on_epic_sync, on_epic_sync_finished};
 
 fn t(key: &str) -> SharedString {
@@ -572,6 +575,7 @@ fn card_action(card: &'static str, action: &str, cx: &mut App) {
         "retroachievements" => ra_action(action, cx),
         "steam" => steam::on_action(action, cx),
         "epic" => epic::on_action(action, cx),
+        "steam-room" => steam_room::on_action(action, cx),
         _ => {}
     }
 }
@@ -801,7 +805,7 @@ fn card_view(
             .into_any_element()
     } else {
         svg()
-            .path(icon(if card.id == "steam" {
+            .path(icon(if card.id == "steam" || card.id == "steam-room" {
                 "steam-integration-logo"
             } else {
                 "epic-integration-logo"
@@ -1013,12 +1017,13 @@ impl SettingsPage {
         let (cards, started, note_width, loading) = match entity(cx) {
             Some(e) => {
                 let s = e.read(cx);
+                let mut cards = vec![steam::card(s, signed_in)];
+                // Hydra's own Steam sign-in, behind its switch
+                cards.extend(steam_room::card());
+                cards.push(epic::card(s, signed_in));
+                cards.push(ra_card(s, signed_in));
                 (
-                    vec![
-                        steam::card(s, signed_in),
-                        epic::card(s, signed_in),
-                        ra_card(s, signed_in),
-                    ],
+                    cards,
                     s.started,
                     s.note_width.clone(),
                     s.ra.loading || steam::animating(s, signed_in) || epic::animating(s),

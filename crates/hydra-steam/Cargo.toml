@@ -1,0 +1,35 @@
+[package]
+name = "hydra-steam"
+description = "Hydra's Steam client: signing in to Steam, and installing and updating Steam games from Steam's servers (steamroom)"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The Steam protocol and the depot downloader. Pinned to a commit after 0.3.0:
+# 0.3.0 builds reqwest and tokio-tungstenite on aws-lc-rs, while this commit
+# uses rustls-no-provider with ring, like the rest of the workspace. Move to a
+# crates.io release once one carries that change.
+steamroom = { git = "https://github.com/landaire/steamroom", rev = "21ba4f8b2117bd72f85b0f3ecde8825a8ca8f128" }
+steamroom-client = { git = "https://github.com/landaire/steamroom", rev = "21ba4f8b2117bd72f85b0f3ecde8825a8ca8f128" }
+tokio.workspace = true
+# the free space on the library's drive, checked before downloading
+fs2 = "0.4"
+# the chunks steamroom-client fetches
+bytes = "1"
+tokio-util = "0.7"
+thiserror = "2"
+base64.workspace = true
+serde_json.workspace = true
+log.workspace = true
+hydra-safe-storage = { path = "../hydra-safe-storage" }
+serde.workspace = true
+# Steam's poll messages, for the QR sign-in (the same prost as steamroom)
+prost = "0.14"
+# the sign-in QR code's modules
+qrcode = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+# paused time for the speed-limit tests
+tokio = { workspace = true, features = ["test-util"] }

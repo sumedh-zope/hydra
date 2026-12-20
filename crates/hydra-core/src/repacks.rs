@@ -25,11 +25,14 @@ pub enum Downloader {
     ArchiveOrg = 14,
     Epic = 15,
     FileKeeper = 16,
+    /// Hydra's own Steam client (hydra-steam): an install from Steam's
+    /// servers into a Steam library, never a repack link.
+    Steam = 17,
 }
 
 impl Downloader {
     /// Every downloader, in numeric order.
-    pub const ALL: [Downloader; 16] = [
+    pub const ALL: [Downloader; 17] = [
         Downloader::RealDebrid,
         Downloader::Torrent,
         Downloader::Gofile,
@@ -46,6 +49,7 @@ impl Downloader {
         Downloader::ArchiveOrg,
         Downloader::Epic,
         Downloader::FileKeeper,
+        Downloader::Steam,
     ];
 
     pub fn from_i64(value: i64) -> Option<Self> {
@@ -71,6 +75,7 @@ impl Downloader {
             Downloader::ArchiveOrg => "Archive.org",
             Downloader::Epic => "Epic Games",
             Downloader::FileKeeper => "FileKeeper",
+            Downloader::Steam => "Steam",
         }
     }
 }
@@ -417,7 +422,7 @@ pub fn download_options(repack: &Map<String, Value>, ctx: &OptionsContext) -> Ve
     }
     let mut options: Vec<DownloadOption> = Downloader::ALL
         .into_iter()
-        .filter(|d| *d != Downloader::Epic && *d != Downloader::Hydra)
+        .filter(|d| !matches!(d, Downloader::Epic | Downloader::Steam | Downloader::Hydra))
         .filter_map(|downloader| {
             let (_, has_available, _) = *found.iter().find(|(d, _, _)| *d == downloader)?;
             if (downloader == Downloader::Premiumize && !ctx.premiumize_feature)

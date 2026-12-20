@@ -174,10 +174,10 @@ pub fn delete_game_folder(db: &Db, id: &str, delete_source_archive: bool) -> Res
     let Some(download) = db.get_in::<Map<String, Value>>(keys::DOWNLOADS, id) else {
         return Ok(());
     };
-    if download.get("downloader").and_then(Value::as_i64)
-        == Some(hydra_core::repacks::Downloader::Epic as i64)
-    {
-        return Err("TODO(downloads): removing Epic installations".into());
+    // Epic and Steam installs leave through their downloader
+    // (Manager::external_removal); here only when it can't
+    if crate::manager::is_external(&download) {
+        return Err("integration-unavailable".into());
     }
     let folder = folder_path(&download);
     if let Some(folder) = &folder {
@@ -196,6 +196,14 @@ pub fn delete_game_folder(db: &Db, id: &str, delete_source_archive: bool) -> Res
             log::error!("[deleteGameFolder] Failed to delete source archive {error}");
         }
     }
+    forget_download(db, id, folder.as_deref());
+    Ok(())
+}
+
+/// After an install's files are gone: the download record and its place
+/// in the queue go, and the game loses the executable, size and discs that
+/// were inside `folder` (all of them without one).
+pub fn forget_download(db: &Db, id: &str, folder: Option<&Path>) {
     let _ = db.delete_in(keys::DOWNLOADS, id);
     // the layout forgets it
     let downloads = layout::all(db);
@@ -243,5 +251,4 @@ pub fn delete_game_folder(db: &Db, id: &str, delete_source_archive: bool) -> Res
             }
         }
     });
-    Ok(())
 }

@@ -762,13 +762,14 @@ fn activated(id: &str, window: &mut Window, cx: &mut App) {
                         group.game.shop().to_string(),
                         group.game.object_id().to_string(),
                     );
+                    let key = crate::game::option_actions::steam_uninstall_text();
                     let mut confirm = Confirm::new(
-                        tr("game_details.steam_uninstall_title"),
+                        tr(&format!("game_details.{key}_title")),
                         tr_with(
-                            "game_details.steam_uninstall_description",
+                            &format!("game_details.{key}_description"),
                             &[("game", title.into())],
                         ),
-                        tr("game_details.steam_uninstall_confirm"),
+                        tr(&format!("game_details.{key}_confirm")),
                         tr("game_details.cancel"),
                         true,
                         move |_, cx| {
@@ -917,7 +918,10 @@ fn remove_files(shop: &str, object_id: &str, delete_archive: bool, cx: &mut App)
                 Ok(()) => toast::success(tr("game_details.files_removed_success"), cx),
                 Err(error) => {
                     log::error!("Failed to remove files: {error}");
-                    toast::error(tr("game_details.failed_remove_files"), cx);
+                    toast::error(
+                        super::epic::removal_error_text(&error, "game_details.failed_remove_files"),
+                        cx,
+                    );
                 }
             }
             crate::services::downloads::touch(cx);
