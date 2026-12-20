@@ -373,6 +373,85 @@ pub fn store_details(
     })))
 }
 
+fn offers_query() -> &'static str {
+    r#"query($namespace: String!, $country: String!) {
+  Catalog { catalogOffers(namespace: $namespace, params: { count: 50, country: $country }) {
+    elements { id namespace offerType items { id namespace } price(country: $country) { totalPrice { discountPrice } } }
+  } }
+}"#
+}
+
+/// A free offer on the store, to place a $0 order for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreeOffer {
+    pub namespace: String,
+    pub offer_id: String,
+}
+
+impl FreeOffer {
+    /// Epic's checkout for the offer: the user signs in and places the
+    /// order there.
+    pub fn checkout_url(&self) -> String {
+        format!(
+            "https://store.epicgames.com/purchase?offers=1-{}-{}",
+            self.namespace, self.offer_id
+        )
+    }
+}
+
+/// The offer for `item_id` in the catalog answer, when it costs nothing
+/// now: the base game's offer first, else the only one that carries it.
+fn pick_free_offer(data: &Value, namespace: &str, item_id: &str) -> Option<FreeOffer> {
+    let offers: Vec<&Value> = data
+        .pointer("/Catalog/catalogOffers/elements")?
+        .as_array()?
+        .iter()
+        .filter(|offer| {
+            text(offer, "namespace") == Some(namespace)
+                && list(offer, "items").iter().any(|item| {
+                    text(item, "namespace") == Some(namespace) && text(item, "id") == Some(item_id)
+                })
+        })
+        .collect();
+    let offer = offers
+        .iter()
+        .find(|offer| text(offer, "offerType") == Some("BASE_GAME"))
+        .or(match offers.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        })?;
+    let price = offer
+        .pointer("/price/totalPrice/discountPrice")
+        .and_then(Value::as_i64)?;
+    let offer_id = text(offer, "id")?;
+    (price == 0).then(|| FreeOffer {
+        namespace: namespace.to_string(),
+        offer_id: offer_id.to_string(),
+    })
+}
+
+/// The game's offer when it is free on the store right now (free to play,
+/// or a free-to-keep promotion); `Ok(None)` when it costs money, or the id
+/// isn't `namespace:item`.
+pub fn free_offer(
+    client: &reqwest::blocking::Client,
+    object_id: &str,
+) -> Result<Option<FreeOffer>, String> {
+    let mut parts = object_id.split(':');
+    let (Some(namespace), Some(item_id), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    if namespace.is_empty() || item_id.is_empty() {
+        return Ok(None);
+    }
+    let data = graphql(
+        client,
+        offers_query(),
+        json!({ "namespace": namespace, "country": "US" }),
+    )?;
+    Ok(pick_free_offer(&data, namespace, item_id))
+}
+
 /// The Steam-shaped ShopDetails, without `assets`. `release_date` formats
 /// `data.releaseDate` (day, long month and year in `language`, in UTC),
 /// `None` keeping the raw text.
@@ -687,4 +766,43 @@ fn absolute_url(value: &str) -> Option<String> {
     let base = reqwest::Url::parse("https://store.epicgames.com").ok()?;
     let url = base.join(value.trim()).ok()?;
     matches!(url.scheme(), "http" | "https").then(|| url.to_string())
+}
+
+#[cfg(test)]
+mod free_offer_tests {
+    use super::*;
+
+    #[test]
+    fn a_free_base_game_offer_is_picked() {
+        let data = json!({ "Catalog": { "catalogOffers": { "elements": [
+            { "id": "dlc", "namespace": "ns", "offerType": "DLC",
+              "items": [{ "id": "item", "namespace": "ns" }],
+              "price": { "totalPrice": { "discountPrice": 0 } } },
+            { "id": "base", "namespace": "ns", "offerType": "BASE_GAME",
+              "items": [{ "id": "item", "namespace": "ns" }],
+              "price": { "totalPrice": { "discountPrice": 0 } } },
+        ] } } });
+        let offer = pick_free_offer(&data, "ns", "item").unwrap();
+        assert_eq!(offer.offer_id, "base");
+        assert_eq!(
+            offer.checkout_url(),
+            "https://store.epicgames.com/purchase?offers=1-ns-base"
+        );
+    }
+
+    #[test]
+    fn a_paid_or_unknown_offer_is_not_free() {
+        let paid = json!({ "Catalog": { "catalogOffers": { "elements": [
+            { "id": "base", "namespace": "ns", "offerType": "BASE_GAME",
+              "items": [{ "id": "item", "namespace": "ns" }],
+              "price": { "totalPrice": { "discountPrice": 1999 } } },
+        ] } } });
+        assert_eq!(pick_free_offer(&paid, "ns", "item"), None);
+        assert_eq!(pick_free_offer(&paid, "ns", "other"), None);
+        let no_price = json!({ "Catalog": { "catalogOffers": { "elements": [
+            { "id": "base", "namespace": "ns", "offerType": "BASE_GAME",
+              "items": [{ "id": "item", "namespace": "ns" }] },
+        ] } } });
+        assert_eq!(pick_free_offer(&no_price, "ns", "item"), None);
+    }
 }

@@ -41,6 +41,11 @@ impl Session {
         })
     }
 
+    /// The country Steam placed the connection in at sign-in.
+    pub fn country(&self) -> Option<&str> {
+        self.client.ip_country_code()
+    }
+
     /// The app's product info as a KeyValue tree (its `appinfo` root).
     pub async fn app_info(&self, app: u32) -> Result<KeyValue> {
         Ok(self.app_info_with_token(app).await?.1)
@@ -102,6 +107,28 @@ impl Session {
             .client
             .get_depot_decryption_key(DepotId(depot), AppId(app))
             .await?)
+    }
+
+    /// Adds the app's free license to the account (a free-to-play game, a
+    /// demo, a free-to-keep promotion). [`Error::NotFree`] when Steam grants
+    /// nothing for it.
+    pub async fn request_free_license(&self, app: u32) -> Result<()> {
+        let _turn = self.turn.lock().await;
+        let granted = self.client.request_free_license(&[AppId(app)]).await?;
+        log::info!(
+            "[steam] free license for app {app}: packages {:?}, apps {:?}",
+            granted
+                .granted_packages
+                .iter()
+                .map(|p| p.0)
+                .collect::<Vec<_>>(),
+            granted.granted_apps.iter().map(|a| a.0).collect::<Vec<_>>()
+        );
+        if granted_any(&granted, app) {
+            Ok(())
+        } else {
+            Err(Error::NotFree { app })
+        }
     }
 
     /// The code the CDN wants for this manifest (0 when it wants none).
@@ -285,6 +312,17 @@ impl BlockingSession {
         crate::runtime::block_on(crate::update::check(&self.session, library, app_id, branch))
     }
 
+    /// Adds the app's free license (see [`Session::request_free_license`]).
+    pub fn request_free_license(&self, app_id: u32) -> Result<()> {
+        crate::runtime::block_on(self.session.request_free_license(app_id))
+    }
+
+    /// Whether the app is free to add and already owned (see
+    /// [`crate::store::free_status`]).
+    pub fn free_status(&self, app_id: u32) -> Result<crate::store::FreeStatus> {
+        crate::runtime::block_on(crate::store::free_status(&self.session, app_id, "english"))
+    }
+
     /// The game's branches to offer (see [`crate::branches::offered`]).
     pub fn branches(
         &self,
@@ -318,10 +356,39 @@ impl BlockingSession {
 }
 
 /// PICS app data is binary KeyValues (first byte 0) or text.
+/// Whether a free license answer granted the app (or a package, which is
+/// how Steam grants most free licenses).
+fn granted_any(granted: &steamroom::apps::FreeLicense, app: u32) -> bool {
+    !granted.granted_packages.is_empty() || granted.granted_apps.contains(&AppId(app))
+}
+
 pub fn parse_product_info(data: &[u8]) -> Option<KeyValue> {
     if data.first() == Some(&0) {
         return key_value::parse_binary_kv(data).ok();
     }
     let text = String::from_utf8_lossy(data);
     key_value::parse_text_kv(text.trim_matches('\0')).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steamroom::apps::FreeLicense;
+    use steamroom::depot::PackageId;
+
+    #[test]
+    fn a_free_license_counts_when_anything_was_granted() {
+        let none = FreeLicense::default();
+        assert!(!granted_any(&none, 570));
+        let package = FreeLicense {
+            granted_packages: vec![PackageId(197846)],
+            granted_apps: Vec::new(),
+        };
+        assert!(granted_any(&package, 570));
+        let app = FreeLicense {
+            granted_packages: Vec::new(),
+            granted_apps: vec![AppId(570)],
+        };
+        assert!(granted_any(&app, 570));
+    }
 }

@@ -47,6 +47,9 @@ pub enum Error {
     /// The appmanifest's install folder isn't a plain folder name.
     #[error("app {app}'s install folder isn't safe to remove")]
     UnsafeInstallDir { app: u32 },
+    /// The app has no free license to give (not free, or already owned).
+    #[error("app {app} has no free license")]
+    NotFree { app: u32 },
     /// Steam refused a call (access denied).
     #[error("Steam refused the request")]
     Denied,
@@ -93,6 +96,7 @@ impl Error {
             Error::DiskFull { .. } => "steam-disk-full",
             Error::NotInstalled { .. } => "steam-not-installed",
             Error::UnsafeInstallDir { .. } => "steam-unsafe-install-dir",
+            Error::NotFree { .. } => "steam-not-free",
             Error::Denied => "steam-denied",
             Error::RateLimited => "steam-rate-limited",
             Error::QrExpired => "steam-qr-expired",
@@ -141,6 +145,12 @@ impl From<steamroom::Error> for Error {
             steamroom::Error::Connection(ConnectionError::ServiceMethodFailed(
                 EResultError::RateLimitExceeded,
             )) => Error::RateLimited,
+            steamroom::Error::Connection(ConnectionError::FreeLicenseRejected {
+                result: EResultError::RateLimitExceeded,
+            }) => Error::RateLimited,
+            steamroom::Error::Connection(ConnectionError::FreeLicenseRejected { .. }) => {
+                Error::Denied
+            }
             steamroom::Error::Connection(
                 ConnectionError::BranchPasswordRejected { .. }
                 | ConnectionError::PrivateBranchDenied { .. },
@@ -180,6 +190,11 @@ mod tests {
         ))
         .into();
         assert_eq!(limited.code(), "steam-rate-limited");
+        let refused: Error = steamroom::Error::Connection(ConnectionError::FreeLicenseRejected {
+            result: EResultError::Fail,
+        })
+        .into();
+        assert!(matches!(refused, Error::Denied));
     }
 
     #[test]

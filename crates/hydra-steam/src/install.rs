@@ -427,10 +427,27 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
     let pool = CdnServerPool::new(servers.iter().map(|s| s.0.clone()).collect());
     let mut plans = Vec::with_capacity(selected.len());
     let mut auth_tokens = HashMap::new();
+    // a game's depot the account's licenses don't include (some games ship
+    // the same files in a depot per package) is left out, as the Steam
+    // client does, while another depot installs
+    let mut refused = None;
     for choice in &selected {
         let key = match known_keys.remove(&choice.depot) {
             Some(key) => key,
-            None => session.depot_key(app, choice.depot).await?,
+            None => match session.depot_key(app, choice.depot).await {
+                Ok(key) => key,
+                Err(error @ Error::NotOwned { .. })
+                    if dlc_of.get(&choice.depot).copied().flatten().is_none() =>
+                {
+                    log::info!(
+                        "[steam] depot {} isn't in the account's licenses, left out",
+                        choice.depot
+                    );
+                    refused.get_or_insert(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
         };
         let auth = session.cdn_auth_token(app, choice.depot, &first_host).await;
         let manifest = match read_cached_manifest(&request.state_dir, choice.depot, choice.manifest)
@@ -471,6 +488,11 @@ async fn run(request: Request, progress: Arc<Progress>) -> Result<Outcome> {
             key,
             dlc_app_id: dlc_of.get(&choice.depot).copied().flatten(),
         });
+    }
+    if plans.is_empty()
+        && let Some(error) = refused
+    {
+        return Err(error);
     }
     drop(session);
 

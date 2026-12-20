@@ -31,6 +31,7 @@ pub mod epic_auth_window;
 pub mod epic_launch;
 pub mod epic_linux;
 pub mod epic_managed;
+pub mod epic_store_window;
 pub mod error_screen;
 pub mod favorites;
 pub mod features;

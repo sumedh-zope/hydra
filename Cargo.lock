@@ -8318,7 +8318,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "steamroom"
 version = "0.4.0"
-source = "git+https://github.com/landaire/steamroom?rev=21ba4f8b2117bd72f85b0f3ecde8825a8ca8f128#21ba4f8b2117bd72f85b0f3ecde8825a8ca8f128"
+source = "git+https://github.com/sumedh-zope/steamroom?rev=1add0e23cf4ca7fa864d6974e6126ed998c153aa#1add0e23cf4ca7fa864d6974e6126ed998c153aa"
 dependencies = [
  "adler",
  "aes 0.9.4",
@@ -8359,7 +8359,7 @@ dependencies = [
 [[package]]
 name = "steamroom-client"
 version = "0.4.0"
-source = "git+https://github.com/landaire/steamroom?rev=21ba4f8b2117bd72f85b0f3ecde8825a8ca8f128#21ba4f8b2117bd72f85b0f3ecde8825a8ca8f128"
+source = "git+https://github.com/sumedh-zope/steamroom?rev=1add0e23cf4ca7fa864d6974e6126ed998c153aa#1add0e23cf4ca7fa864d6974e6126ed998c153aa"
 dependencies = [
  "base64 0.22.1",
  "bytes",
