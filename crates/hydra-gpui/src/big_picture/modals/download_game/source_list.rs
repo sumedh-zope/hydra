@@ -47,9 +47,11 @@ fn id_of(value: Option<&Value>) -> String {
 }
 
 impl DownloadGameModal {
-    /// The Steam option's game: the library group's active Steam import
-    /// that has no executable, or one that isn't Steam's.
-    fn steam_member(&self) -> Option<String> {
+    /// The Steam option's game and whether it's claimed first: the library
+    /// group's active Steam import that has no executable, or one that isn't
+    /// Steam's; without an import, a Steam game that is free and not on the
+    /// account (`steam_free`).
+    fn steam_member(&self) -> Option<(String, bool)> {
         let (shop, object_id) = (self.game.shop.clone(), self.game.object_id.clone());
         let presentation = crate::big_picture::library::with_store(|store| {
             hydra_bp_data::library::find_library_game_presentation(
@@ -58,17 +60,27 @@ impl DownloadGameModal {
                 &object_id,
                 &[],
             )
-        })?;
-        let member = presentation
-            .members
-            .iter()
-            .filter(|g| !g.flag("isDeleted"))
-            .find(|g| {
-                g.shop() == "steam" && g.get("hasActiveSteamImport") == Some(&Value::Bool(true))
-            })?;
+        });
+        let member = presentation.as_ref().and_then(|presentation| {
+            presentation
+                .members
+                .iter()
+                .filter(|g| !g.flag("isDeleted"))
+                .find(|g| {
+                    g.shop() == "steam" && g.get("hasActiveSteamImport") == Some(&Value::Bool(true))
+                })
+        });
+        let Some(member) = member else {
+            let free = crate::game::steam_free::offered(&shop, &object_id, |cx| {
+                if let Some(root) = crate::big_picture::root() {
+                    root.update(cx, |_, cx| cx.notify());
+                }
+            });
+            return free.then_some((object_id, true));
+        };
         let no_executable = member.str("executablePath").is_none_or(str::is_empty)
             || crate::services::steam_executable_check::is_non_steam_executable(&member.0);
-        no_executable.then(|| member.object_id().to_string())
+        no_executable.then(|| (member.object_id().to_string(), false))
     }
 
     pub(super) fn render_source_list(
@@ -139,7 +151,22 @@ impl DownloadGameModal {
                     || "epic games".contains(&steam_term)
                     || self.game.title.to_lowercase().contains(&steam_term))
         });
-        let has_official = steam.is_some() || epic.is_some();
+        // else a free Epic game the account doesn't have: its checkout first
+        let epic_free = if epic.is_none() && !loading && self.selected_sources.is_empty() {
+            crate::game::epic_free::offered(&self.game.shop, &self.game.object_id, |cx| {
+                if let Some(root) = crate::big_picture::root() {
+                    root.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .filter(|_| {
+                steam_term.is_empty()
+                    || "epic games".contains(&steam_term)
+                    || self.game.title.to_lowercase().contains(&steam_term)
+            })
+        } else {
+            None
+        };
+        let has_official = steam.is_some() || epic.is_some() || epic_free.is_some();
         let show_structural = structural && !has_official;
         let show_search_empty = search_empty && !has_official;
 
@@ -235,7 +262,7 @@ impl DownloadGameModal {
                                 ..Default::default()
                             })
                     };
-                    if let Some(app_id) = steam.clone() {
+                    if let Some((app_id, claim)) = steam.clone() {
                         // one option per Steam library when there's a choice
                         // (Hydra's own Steam client, a game not installed yet)
                         let targets: Vec<(String, Option<std::path::PathBuf>, gpui::SharedString)> =
@@ -255,18 +282,33 @@ impl DownloadGameModal {
                                 None => vec![(
                                     "download-game-modal-steam-option".to_string(),
                                     None,
-                                    crate::app::tr("game_details.download_on_steam"),
+                                    crate::app::tr(if claim {
+                                        "game_details.add_free_on_steam"
+                                    } else {
+                                        "game_details.download_on_steam"
+                                    }),
                                 )],
                             };
                         for (index, (focus_id, library, label)) in targets.into_iter().enumerate() {
                             let app_id = app_id.clone();
+                            let title = self.game.title.clone();
                             let select = Handler::new(move |window, cx| {
                                 // install on Steam (a real action: never pressed in tests)
-                                crate::services::steam_downloads::install_into(
-                                    &app_id,
-                                    library.clone(),
-                                    cx,
-                                );
+                                let id = app_id.clone();
+                                let library = library.clone();
+                                let install = move |cx: &mut gpui::App| {
+                                    crate::services::steam_downloads::install_into(
+                                        &id, library, cx,
+                                    );
+                                };
+                                if claim {
+                                    // add the free license first (the user's press)
+                                    crate::game::steam_free::claim_and_install(
+                                        &app_id, &title, install,
+                                    );
+                                } else {
+                                    install(cx);
+                                }
                                 update(access, cx, |m| m.close());
                                 let _ = window;
                             });
@@ -297,6 +339,26 @@ impl DownloadGameModal {
                                 logo: "epic-integration-logo",
                                 title: self.game.title.clone().into(),
                                 label: crate::app::tr("game_details.download_on_epic"),
+                                steal_focus_on_appear: steam.is_none(),
+                                overrides: None,
+                                on_select: select,
+                            }
+                            .render(),
+                        );
+                    }
+                    if let Some(offer) = epic_free.clone() {
+                        // Epic's checkout (the user places the order there)
+                        let object_id = self.game.object_id.clone();
+                        let select = Handler::new(move |_, cx| {
+                            crate::game::epic_free::get(&object_id, &offer, cx);
+                            update(access, cx, |m| m.close());
+                        });
+                        items.push(
+                            StoreOption {
+                                focus_id: super::epic::OPTION_ID.into(),
+                                logo: "epic-integration-logo",
+                                title: self.game.title.clone().into(),
+                                label: crate::app::tr("game_details.get_free_on_epic"),
                                 steal_focus_on_appear: steam.is_none(),
                                 overrides: None,
                                 on_select: select,

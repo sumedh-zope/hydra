@@ -650,6 +650,28 @@ impl GamePage {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
+        // a free Epic game's checkout closed and the sync imported it: its
+        // install opens
+        if super::epic_free::pending(&self.route.object_id)
+            && self
+                .entry
+                .as_ref()
+                .and_then(|e| super::epic_install::epic_member(&e.members))
+                .is_some()
+        {
+            super::epic_free::clear(&self.route.object_id);
+            crate::components::toast::success(
+                crate::app::tr_with(
+                    "game_details.got_free_on_epic",
+                    &[("title", self.title.to_string().into())],
+                ),
+                cx,
+            );
+            let weak = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |page, cx| page.open_epic_install(cx));
+            });
+        }
         if self
             .download
             .settings
@@ -709,8 +731,15 @@ impl GamePage {
     /// The Steam option: the library group's Steam import (whatever store
     /// the page was opened from) with no executable yet, or one that isn't
     /// Steam's, while no source filter is set and `term` matches "steam" or
-    /// the page's title. Gives the title and the Steam app id.
-    fn steam_option(&self, term: &str, no_source_filter: bool) -> Option<(SharedString, String)> {
+    /// the page's title. Without an import, a Steam page's game that is free
+    /// and not on the account (`steam_free`), to claim first. Gives the
+    /// title, the Steam app id and whether it is claimed first.
+    fn steam_option(
+        &self,
+        term: &str,
+        no_source_filter: bool,
+        redraw: impl FnOnce(&mut gpui::App) + Send + 'static,
+    ) -> Option<(SharedString, String, bool)> {
         if !no_source_filter {
             return None;
         }
@@ -723,16 +752,32 @@ impl GamePage {
                 .unwrap_or_else(|| self.route.title.clone());
             let matches =
                 term.is_empty() || "steam".contains(term) || title.to_lowercase().contains(term);
-            return matches.then(|| (title.into(), self.route.object_id.clone()));
+            return matches.then(|| (title.into(), self.route.object_id.clone(), false));
         }
+        let member = self.entry.as_ref().and_then(|entry| {
+            entry
+                .members
+                .iter()
+                .filter(|g| !g.flag("isDeleted"))
+                .find(|g| {
+                    g.shop() == "steam" && g.get("hasActiveSteamImport") == Some(&Value::Bool(true))
+                })
+        });
+        let Some(member) = member else {
+            // a free game the account doesn't have
+            if !super::steam_free::offered(&self.route.shop, &self.route.object_id, redraw) {
+                return None;
+            }
+            let title = self
+                .details
+                .as_ref()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| self.route.title.clone());
+            let matches =
+                term.is_empty() || "steam".contains(term) || title.to_lowercase().contains(term);
+            return matches.then(|| (title.into(), self.route.object_id.clone(), true));
+        };
         let entry = self.entry.as_ref()?;
-        let member = entry
-            .members
-            .iter()
-            .filter(|g| !g.flag("isDeleted"))
-            .find(|g| {
-                g.shop() == "steam" && g.get("hasActiveSteamImport") == Some(&Value::Bool(true))
-            })?;
         // no executable yet, or one that isn't Steam's
         let no_executable = member.str("executablePath").is_none_or(str::is_empty)
             || crate::services::steam_executable_check::is_non_steam_executable(&member.0);
@@ -744,7 +789,7 @@ impl GamePage {
             .to_string();
         let matches =
             term.is_empty() || "steam".contains(term) || title.to_lowercase().contains(term);
-        (no_executable && matches).then(|| (title.into(), member.object_id().to_string()))
+        (no_executable && matches).then(|| (title.into(), member.object_id().to_string(), false))
     }
 
     fn render_repacks(
@@ -897,9 +942,12 @@ impl GamePage {
         let mut list: Vec<AnyElement> = Vec::new();
         // the Steam option: a game imported from the Steam library with no
         // executable yet, kept by the filter like a "Steam" option
-        let steam_option = self.steam_option(&term, r.fingerprints.is_empty());
-        let steam_title = steam_option.as_ref().map(|(title, _)| title.clone());
-        if let Some((title, app_id)) = steam_option {
+        let weak = cx.entity().downgrade();
+        let steam_option = self.steam_option(&term, r.fingerprints.is_empty(), move |cx| {
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        });
+        let steam_title = steam_option.as_ref().map(|(title, _, _)| title.clone());
+        if let Some((title, app_id, claim)) = steam_option {
             // the row's bounds: the Steam library menu opens at it
             let anchor: BoundsCell = Default::default();
             list.push(
@@ -914,18 +962,31 @@ impl GamePage {
                     })
                     // install through Steam (into the library picked, when
                     // there's a choice), then close
-                    .on_click(cx.listener(move |page: &mut GamePage, _, _, cx| {
-                        let weak = cx.entity().downgrade();
-                        crate::services::steam_downloads::install_with_choice(
-                            &app_id,
-                            anchor.get(),
-                            move |cx| {
-                                let _ = weak.update(cx, |page, cx| page.close_repacks(cx));
-                            },
-                            cx,
-                        );
-                        let _ = page;
-                    }))
+                    .on_click({
+                        let title = title.clone();
+                        cx.listener(move |page: &mut GamePage, _, _, cx| {
+                            let weak = cx.entity().downgrade();
+                            let app_id = app_id.clone();
+                            let anchor = anchor.get();
+                            let install = move |cx: &mut gpui::App| {
+                                crate::services::steam_downloads::install_with_choice(
+                                    &app_id,
+                                    anchor,
+                                    move |cx| {
+                                        let _ = weak.update(cx, |page, cx| page.close_repacks(cx));
+                                    },
+                                    cx,
+                                );
+                            };
+                            if claim {
+                                // add the free license first (the user's click)
+                                let id = page.route.object_id.clone();
+                                super::steam_free::claim_and_install(&id, &title, install);
+                            } else {
+                                install(cx);
+                            }
+                        })
+                    })
                     .child(
                         div()
                             .flex()
@@ -953,22 +1014,57 @@ impl GamePage {
                             .text_size(px(theme::SMALL_SIZE))
                             .text_color(hex(theme::BODY))
                             .map(|d| repack_text(d, true))
-                            .child(tr("game_details.download_on_steam")),
+                            .child(tr(if claim {
+                                "game_details.add_free_on_steam"
+                            } else {
+                                "game_details.download_on_steam"
+                            })),
                     )
                     .child(orb("steam".into(), "online"))
                     .into_any_element(),
             );
         }
         // the Epic option: the group's Epic import in the current link (no orb)
-        let epic_title = self.epic_option(&term, r.fingerprints.is_empty());
+        let mut epic_title = self.epic_option(&term, r.fingerprints.is_empty());
+        // else a free Epic game the account doesn't have: its checkout first
+        let epic_free = if epic_title.is_none() && r.fingerprints.is_empty() {
+            let weak = cx.entity().downgrade();
+            super::epic_free::offered(&self.route.shop, &self.route.object_id, move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            })
+            .filter(|_| {
+                term.is_empty()
+                    || "epic games".contains(term.as_str())
+                    || self.title.to_lowercase().contains(term.as_str())
+            })
+        } else {
+            None
+        };
+        if epic_free.is_some() {
+            epic_title = Some(self.title.clone());
+        }
         if let Some(title) = epic_title.clone() {
+            let free = epic_free.clone();
+            let label = if free.is_some() {
+                "game_details.get_free_on_epic"
+            } else {
+                "game_details.download_on_epic"
+            };
             list.push(
                 div()
                     .id("repack-epic")
                     .map(repack_row)
-                    .on_click(
-                        cx.listener(|page: &mut GamePage, _, _, cx| page.open_epic_install(cx)),
-                    )
+                    .on_click(cx.listener(move |page: &mut GamePage, _, _, cx| {
+                        match &free {
+                            // Epic's checkout (the user places the order)
+                            Some(offer) => {
+                                let id = page.route.object_id.clone();
+                                super::epic_free::get(&id, offer, cx);
+                                page.close_repacks(cx);
+                            }
+                            None => page.open_epic_install(cx),
+                        }
+                    }))
                     .child(
                         div()
                             .flex()
@@ -996,7 +1092,7 @@ impl GamePage {
                             .text_size(px(theme::SMALL_SIZE))
                             .text_color(hex(theme::BODY))
                             .map(|d| repack_text(d, true))
-                            .child(tr("game_details.download_on_epic")),
+                            .child(tr(label)),
                     )
                     .into_any_element(),
             );

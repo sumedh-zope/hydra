@@ -37,6 +37,8 @@ struct StoreBrowseContext {
 
 #[derive(Clone, PartialEq, Message)]
 struct StoreBrowseItemDataRequest {
+    #[prost(bool, optional, tag = "4")]
+    include_all_purchase_options: Option<bool>,
     #[prost(bool, optional, tag = "16")]
     apply_user_filters: Option<bool>,
 }
@@ -58,6 +60,14 @@ struct StoreBrowseFilterFailure {
 }
 
 #[derive(Clone, PartialEq, Message)]
+struct PurchaseOption {
+    #[prost(int32, optional, tag = "1")]
+    packageid: Option<i32>,
+    #[prost(bool, optional, tag = "13")]
+    is_free_to_keep: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 struct StoreItem {
     #[prost(uint32, optional, tag = "2")]
     id: Option<u32>,
@@ -65,6 +75,10 @@ struct StoreItem {
     success: Option<u32>,
     #[prost(uint32, optional, tag = "9")]
     appid: Option<u32>,
+    #[prost(bool, optional, tag = "13")]
+    is_free: Option<bool>,
+    #[prost(message, optional, tag = "40")]
+    best_purchase_option: Option<PurchaseOption>,
     #[prost(message, optional, tag = "70")]
     user_filter_failure: Option<StoreBrowseFilterFailure>,
 }
@@ -84,7 +98,19 @@ pub struct Ownership {
     pub unknown: HashSet<u32>,
 }
 
+/// Whether a game is free to add, and whether the account has it already.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FreeStatus {
+    pub owned: bool,
+    /// Free to play, or free to keep for now (a promotion).
+    pub free: bool,
+}
+
 fn request_body(apps: &[u32], language: &str) -> Vec<u8> {
+    request_body_with(apps, language, false)
+}
+
+fn request_body_with(apps: &[u32], language: &str, purchase_options: bool) -> Vec<u8> {
     GetItemsRequest {
         ids: apps
             .iter()
@@ -94,6 +120,7 @@ fn request_body(apps: &[u32], language: &str) -> Vec<u8> {
             language: Some(language.to_string()),
         }),
         data_request: Some(StoreBrowseItemDataRequest {
+            include_all_purchase_options: purchase_options.then_some(true),
             apply_user_filters: Some(true),
         }),
     }
@@ -129,6 +156,46 @@ fn read_answer(apps: &[u32], body: &[u8], into: &mut Ownership) -> Result<()> {
     Ok(())
 }
 
+/// The store's answer for one app: free and owned flags. An app the store
+/// didn't find reads as neither.
+fn read_free_status(app: u32, body: &[u8]) -> Result<FreeStatus> {
+    let response = GetItemsResponse::decode(body)
+        .map_err(|e| crate::Error::Steam(format!("StoreBrowse.GetItems: {e}")))?;
+    let Some(item) = response
+        .store_items
+        .into_iter()
+        .find(|item| item.success == Some(FOUND) && item.appid.or(item.id) == Some(app))
+    else {
+        return Ok(FreeStatus::default());
+    };
+    let owned = item
+        .user_filter_failure
+        .and_then(|f| f.already_owned)
+        .unwrap_or(false);
+    let free_to_keep = item
+        .best_purchase_option
+        .and_then(|o| o.is_free_to_keep)
+        .unwrap_or(false);
+    Ok(FreeStatus {
+        owned,
+        free: item.is_free.unwrap_or(false) || free_to_keep,
+    })
+}
+
+/// Asks the store whether `app` is free to add and already owned.
+pub async fn free_status(session: &Session, app: u32, language: &str) -> Result<FreeStatus> {
+    let reply = session
+        .call_service(GET_ITEMS, &request_body_with(&[app], language, true))
+        .await?;
+    let status = read_free_status(app, &reply)?;
+    log::info!(
+        "[steam] store: app {app} free {} owned {}",
+        status.free,
+        status.owned
+    );
+    Ok(status)
+}
+
 /// Asks the store which of `apps` the session's account owns.
 pub async fn ownership(session: &Session, apps: &[u32], language: &str) -> Result<Ownership> {
     let mut ownership = Ownership::default();
@@ -156,6 +223,8 @@ mod tests {
             id: Some(app),
             success: Some(success),
             appid: Some(app),
+            is_free: None,
+            best_purchase_option: None,
             user_filter_failure: owned.map(|owned| StoreBrowseFilterFailure {
                 already_owned: Some(owned),
             }),
@@ -181,6 +250,64 @@ mod tests {
         assert_eq!(ownership.owned, HashSet::from([10]));
         assert_eq!(ownership.not_owned, HashSet::from([11, 12]));
         assert_eq!(ownership.unknown, HashSet::from([13, 14]));
+    }
+
+    #[test]
+    fn free_status_reads_free_to_play_and_free_to_keep() {
+        let free_to_play = StoreItem {
+            is_free: Some(true),
+            ..item(570, FOUND, None)
+        };
+        let promo = StoreItem {
+            best_purchase_option: Some(PurchaseOption {
+                packageid: Some(1),
+                is_free_to_keep: Some(true),
+            }),
+            ..item(10, FOUND, Some(false))
+        };
+        let paid = item(20, FOUND, None);
+        let owned_free = StoreItem {
+            is_free: Some(true),
+            ..item(30, FOUND, Some(true))
+        };
+        let body = GetItemsResponse {
+            store_items: vec![free_to_play, promo, paid, owned_free],
+        }
+        .encode_to_vec();
+        let status = |app| read_free_status(app, &body).unwrap();
+        assert_eq!(
+            status(570),
+            FreeStatus {
+                owned: false,
+                free: true
+            }
+        );
+        assert_eq!(
+            status(10),
+            FreeStatus {
+                owned: false,
+                free: true
+            }
+        );
+        assert_eq!(status(20), FreeStatus::default());
+        assert_eq!(
+            status(30),
+            FreeStatus {
+                owned: true,
+                free: true
+            }
+        );
+        // not in the answer
+        assert_eq!(status(99), FreeStatus::default());
+    }
+
+    #[test]
+    fn the_free_status_request_asks_for_purchase_options() {
+        let request =
+            GetItemsRequest::decode(&*request_body_with(&[570], "english", true)).unwrap();
+        let data = request.data_request.unwrap();
+        assert_eq!(data.include_all_purchase_options, Some(true));
+        assert_eq!(data.apply_user_filters, Some(true));
     }
 
     #[test]
